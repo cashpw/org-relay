@@ -497,67 +497,80 @@ Signals `org-relay-item-error' on nil target, missing `:id', missing
               (list (format "Unsupported `:target' specification: %S" target)
                     :reason :invalid-target
                     :target target))))
-    (let ((buf (org-relay-org--open-target-file file))
-          (org-relay--in-sync t))
-      (with-current-buffer buf
-        (org-with-wide-buffer
-          (let ((cur-level 0)
-                (cur-beg (point-min))
-                (cur-end (point-max)))
-            (when anchor-id
-              (unless (org-relay-org--goto-id-in-buffer anchor-id)
-                (signal 'org-relay-item-error
-                        (list (format "Target `:id' %s not found in %s"
-                                      anchor-id file)
-                              :reason :target-id-not-found
-                              :id anchor-id
-                              :file file)))
-              (setq cur-level (org-current-level)
-                    cur-beg (line-end-position)
-                    cur-end (save-excursion (org-end-of-subtree t t) (point))))
-            (dolist (seg outline-path)
-              (let* ((next-level (1+ cur-level))
-                     (found (org-relay-org--find-direct-child
-                             seg next-level cur-beg cur-end)))
-                (if found
-                    (save-excursion
-                      (goto-char found)
-                      (setq cur-level next-level
-                            cur-beg (line-end-position)
-                            cur-end (save-excursion
-                                      (org-end-of-subtree t t) (point))))
-                  (unless create-missing
-                    (signal 'org-relay-item-error
-                            (list (format "Outline path segment `%s' not found in %s"
-                                          seg file)
-                                  :reason :outline-path-not-found
-                                  :segment seg
-                                  :outline-path outline-path
-                                  :file file)))
-                  ;; Insert missing ancestor at end of current subtree.
+    (let* ((expanded (expand-file-name file))
+           (was-open (not (null (find-buffer-visiting expanded))))
+           (buf (org-relay-org--open-target-file expanded))
+           (org-relay--in-sync t)
+           (succeeded nil))
+      (unwind-protect
+          (progn
+            (org-relay-org--preflight-buffer buf)
+            (with-current-buffer buf
+              (org-with-wide-buffer
+                (let ((cur-level 0)
+                      (cur-beg (point-min))
+                      (cur-end (point-max)))
+                  (when anchor-id
+                    (unless (org-relay-org--goto-id-in-buffer anchor-id)
+                      (signal 'org-relay-item-error
+                              (list (format "Target `:id' %s not found in %s"
+                                            anchor-id file)
+                                    :reason :target-id-not-found
+                                    :id anchor-id
+                                    :file file)))
+                    (setq cur-level (org-current-level)
+                          cur-beg (line-end-position)
+                          cur-end (save-excursion
+                                    (org-end-of-subtree t t) (point))))
+                  (dolist (seg outline-path)
+                    (let* ((next-level (1+ cur-level))
+                           (found (org-relay-org--find-direct-child
+                                   seg next-level cur-beg cur-end)))
+                      (if found
+                          (save-excursion
+                            (goto-char found)
+                            (setq cur-level next-level
+                                  cur-beg (line-end-position)
+                                  cur-end (save-excursion
+                                            (org-end-of-subtree t t) (point))))
+                        (unless create-missing
+                          (signal 'org-relay-item-error
+                                  (list (format "Outline path segment `%s' not found in %s"
+                                                seg file)
+                                        :reason :outline-path-not-found
+                                        :segment seg
+                                        :outline-path outline-path
+                                        :file file)))
+                        ;; Insert missing ancestor at end of current subtree.
+                        (goto-char cur-end)
+                        (unless (or (bobp) (bolp))
+                          (insert "\n"))
+                        (let ((new-pos (point)))
+                          (insert (make-string next-level ?*)
+                                  " "
+                                  (org-relay-org--sanitize-title seg)
+                                  "\n")
+                          (setq cur-level next-level
+                                cur-beg (save-excursion
+                                          (goto-char new-pos)
+                                          (line-end-position))
+                                cur-end (point))))))
+                  ;; Insert the target leaf heading at end of resolved subtree.
                   (goto-char cur-end)
                   (unless (or (bobp) (bolp))
                     (insert "\n"))
-                  (let ((new-pos (point)))
-                    (insert (make-string next-level ?*)
-                            " "
-                            (org-relay-org--sanitize-title seg)
-                            "\n")
-                    (setq cur-level next-level
-                          cur-beg (save-excursion
-                                    (goto-char new-pos)
-                                    (line-end-position))
-                          cur-end (point))))))
-            ;; Insert the target leaf heading at end of resolved subtree.
-            (goto-char cur-end)
-            (unless (or (bobp) (bolp))
-              (insert "\n"))
-            (let ((leaf-pos (point)))
-              (insert (make-string (1+ cur-level) ?*) " \n")
-              (goto-char leaf-pos)
-              (let ((marker (point-marker)))
-                (org-relay-org--apply-patch-at-point patch)
-                marker))))))))
+                  (let ((leaf-pos (point)))
+                    (insert (make-string (1+ cur-level) ?*) " \n")
+                    (goto-char leaf-pos)
+                    (let ((marker (point-marker)))
+                      (org-relay-org--apply-patch-at-point patch)
+                      (setq succeeded t)
+                      marker))))))
+        (when (and (not succeeded)
+                   (not was-open)
+                   (buffer-live-p buf)
+                   (not (buffer-modified-p buf)))
+          (kill-buffer buf))))))
 
 (defun org-relay-org--apply-remote-delete (policy entry ctx)
   "Apply remote-delete POLICY to heading at point for ENTRY under CTX.

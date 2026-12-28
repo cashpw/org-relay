@@ -855,6 +855,50 @@ Installs a tripwire on broken `org-mem-file-by-id'."
                           mem-file))
            (should (null (funcall (plist-get locator :by-id) "id-missing")))))))))
 
+(ert-deftest org-relay-org-insert-heading-preflights-and-cleans-up-unopened ()
+  "Failed insert preflights read-only files and closes unopened target buffers."
+  (org-relay-test-with-vault vault
+      '(("readonly.org" "* Existing\n")
+        ("missing-path.org" "* Other\n")
+        ("open-ro.org" :open t :content "* Open\n"))
+    (let* ((ro-file (org-relay-test-vault-file vault "readonly.org"))
+           (mp-file (org-relay-test-vault-file vault "missing-path.org"))
+           (open-ro-file (org-relay-test-vault-file vault "open-ro.org"))
+           (open-ro-buf (find-buffer-visiting open-ro-file))
+           (patch '(:todo "TODO" :title "Imported")))
+      (set-file-modes ro-file #o444)
+      (with-current-buffer open-ro-buf
+        (setq buffer-read-only t))
+      (unwind-protect
+          (progn
+            ;; 1. Unopened read-only disk file -> org-relay-item-error + no leaked buffer.
+            (let ((err (should-error
+                        (org-relay-org--insert-heading ro-file patch)
+                        :type 'org-relay-item-error)))
+              (should (eq (plist-get (cddr err) :reason) :read-only))
+              (should-not (find-buffer-visiting ro-file)))
+            ;; 2. Unopened file with missing outline-path -> item-error + no leaked buffer.
+            (let ((err (should-error
+                        (org-relay-org--insert-heading
+                         (list :file mp-file
+                               :outline-path '("Missing")
+                               :create-missing nil)
+                         patch)
+                        :type 'org-relay-item-error)))
+              (should (eq (plist-get (cddr err) :reason) :outline-path-not-found))
+              (should-not (find-buffer-visiting mp-file)))
+            ;; 3. Pre-existing open read-only buffer -> item-error, buffer preserved.
+            (let ((err (should-error
+                        (org-relay-org--insert-heading open-ro-file patch)
+                        :type 'org-relay-item-error)))
+              (should (eq (plist-get (cddr err) :reason) :read-only))
+              (should (buffer-live-p open-ro-buf))
+              (should (eq (find-buffer-visiting open-ro-file) open-ro-buf))))
+        (set-file-modes ro-file #o644)
+        (when (buffer-live-p open-ro-buf)
+          (with-current-buffer open-ro-buf
+            (setq buffer-read-only nil)))))))
+
 (ert-deftest org-relay-org-test-helpers-scenario-and-heading-strictness ()
   "Scenario macro supports :backend override and heading-p rejects unknown keys."
   (let ((custom-be (org-relay-test-fake-backend-create :read-only-p t)))
