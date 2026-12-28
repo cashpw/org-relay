@@ -1,48 +1,33 @@
 # org-relay
 
-`org-relay` is a two-way sync library connecting Org-mode headings with
-external task managers, calendars, issue trackers, and property-driven
-services. Core requires GNU Emacs 29.1+ with zero third-party dependencies and
-installs zero hooks, timers, advice, or file watchers on load.
+`org-relay` syncs Org-mode headings two-way with external task managers,
+calendars, and other services. Keep working in your Org files and Org Agenda
+while a backend plugin such as
+[`org-relay-vikunja`](https://github.com/cashpw/org-relay-vikunja) handles the
+remote service.
 
-## Architecture
+## Why use `org-relay`
 
-Sync runs in a five-stage pipeline separating pure transforms from I/O edges:
+- Manage external tasks, shared checklists, and calendar items in your Org
+  files and Org Agenda instead of jumping between apps
+- Store sync state in Org properties on each heading, with no separate database
+  to maintain or corrupt
+- Refile synced headings anywhere in your Org files; headings stay linked by
+  `:ID:`, not by file name or line position
+- Mirror nested remote projects or folders as nested Org headings, or route
+  items into any file layout with a small Elisp function
+- Catch conflicting edits with a three-way comparison per field and a read-only
+  dry run before anything changes
+- Decide when sync runs instead of fighting background timers: run full syncs
+  manually, or wire one hook to sync single headings as you change TODO states
 
-1. **Read (I/O)**: A pluggable locator scans managed Org headings (by `:ID:`
-   and `:RELAY_REF:`), and the backend pulls remote records.
-2. **Normalize and check (pure)**: Mappers convert native `org-relay-entry`
-   snapshots into canonical `org-relay-item` records and flag duplicate refs,
-   missing `:ID:`s, or malformed baselines.
-3. **Plan (pure)**: `org-relay-plan-sync` runs a 3-way diff over per-field
-   hashes stored in `:RELAY_BASE:` (including dual `local/remote` hashes for
-   lossy fields) and emits typed `org-relay-op` steps.
-4. **Build patches (pure)**: Mappers produce minimal `org-patch` plists and
-   outbound items lazily (skipping body converters on `:noop` items).
-5. **Execute (I/O)**: Preflights target buffers, runs remote writes before
-   local Org patches, reconciles server-mutated fields back to Org, saves
-   crash-safe buffers via `unwind-protect`, and atomically commits disposable
-   `.eld` cursors only after clean runs.
+## Usage
 
-Repository layout:
-
-- `org-relay-backend.el`: Org-agnostic `cl-defgeneric` plugin SPI and standard
-  error conditions (`org-relay-error`, `org-relay-source-error`,
-  `org-relay-item-error`).
-- `org-relay-model.el`: Core structs (`entry`, `item`, `op`, `source`),
-  timestamp and container-path helpers, default mappers, hashing, and the pure
-  3-way planner.
-- `org-relay-org.el`: Heading reader, non-interactive Org patcher, `:target`
-  inserter, remote-delete executor, buffer lifecycle helpers, and the default
-  zero-dependency file locator (`org-relay-locator-files`).
-- `org-relay-org-mem.el`: Optional lazy-loaded `org-mem` locator adapter
-  (`org-relay-locator-org-mem`) for large vaults.
-- `org-relay.el`: Configuration variables, disposable cursor cache, Stage 1-5
-  orchestrator, read-only report buffer, and interactive commands.
-
-## Quick setup
-
-Pair `org-relay` with an external backend plugin such as `org-relay-vikunja`:
+Install `org-relay` alongside a backend plugin such as
+[`org-relay-vikunja`](https://github.com/cashpw/org-relay-vikunja), then
+register one or more sources in `org-relay-sources`. The example below maps
+Vikunja tasks into nested Org headings using Org's default alphabetical
+priorities (`A`, `B`, `C`):
 
 ```elisp
 (use-package org-relay
@@ -69,53 +54,104 @@ Pair `org-relay` with an external backend plugin such as `org-relay-vikunja`:
                                          (org-relay-item-container-id item) ctx)
                           :create-missing t))
           :default-container "Inbox"
-          :map '(:priority ((5 . 0) (4 . 1) (3 . 2) (2 . 3) (1 . 4))
-                 :todo-read (("TODO" . :open) ("INPROGRESS" . :in-progress)
-                             ("DONE" . :done) ("CANCELLED" . :cancelled))
+          :map '(:priority ((5 . ?A) (4 . ?A) (3 . ?B) (2 . ?C) (1 . ?C))
+                 :todo-read (("TODO" . :open) ("DONE" . :done))
                  :todo-write ((:open . "TODO") (:done . "DONE")))))))
 ```
 
-For vaults with thousands of Org files, load `org-relay-org-mem` and set
-`(setq org-relay-locator (org-relay-locator-org-mem))`.
+Start with `M-x org-relay-dry-run` to preview what a sync would import, push,
+or flag in `*org-relay-report*` without touching files or remote items. Run
+`M-x org-relay-sync-all` when the preview looks right, or
+`M-x org-relay-push-new-at-point` on a local Org heading to create it remotely.
 
-## Commands
+### Commands
 
-All `*-at-point` commands work in both `org-mode` and `org-agenda-mode` (via
-`org-hd-marker`):
+Every `*-at-point` command works in both `org-mode` and `org-agenda-mode`:
 
 | Command | Behavior |
-| --- | --- |
-| `org-relay-sync-all` | Sync every source in `org-relay-sources` (`C-u` ignores saved cursors) |
+| :--- | :--- |
+| `org-relay-dry-run` | Preview planned changes in a read-only `*org-relay-report*` buffer without modifying files or remotes |
+| `org-relay-sync-all` | Sync every source in `org-relay-sources` (`C-u` ignores saved cursors for a full resync) |
 | `org-relay-sync-source` | Sync one named source (`C-u` forces a full resync) |
-| `org-relay-dry-run` | Run planning only and open a read-only preview in `*org-relay-report*` |
 | `org-relay-sync-item-at-point` | Sync the linked heading at point (`C-u` overrides conflict policy) |
-| `org-relay-sync-item-at-point-maybe` | Hook-safe wrapper for `org-trigger-hook` (skips repeat recursion and warns on offline errors) |
-| `org-relay-push-new-at-point` | Push an unlinked heading remotely (`C-u` forces container prompt) |
-| `org-relay-delete-at-point` | Confirm, delete remotely, and strip sync properties after `:ok` |
-| `org-relay-unlink-at-point` | Strip `:RELAY_REF:` and `:RELAY_BASE:` locally with zero remote calls |
+| `org-relay-sync-item-at-point-maybe` | Hook-safe wrapper for `org-trigger-hook` that skips repeat recursion and warns instead of aborting when offline |
+| `org-relay-push-new-at-point` | Export an unlinked heading to a remote source (`C-u` prompts for a container) |
+| `org-relay-delete-at-point` | Ask for confirmation, delete remotely, and strip sync properties locally |
+| `org-relay-unlink-at-point` | Remove `:RELAY_REF:` and `:RELAY_BASE:` locally without touching the remote item |
 
-## Backend plugin SPI
+### Large Org vaults
 
-Third-party backends define a `cl-defstruct` and specialize `cl-defgeneric`
-methods from `org-relay-backend.el`. Read-only feeds only need `pull` and
-`read-only-p`; full two-way plugins also specialize `get`, `create`, `update`,
-and `delete`:
+By default `org-relay` scans your `org-agenda-files` (plus sibling archive
+files). If your Org directory holds thousands of files and you already use
+`org-mem`, switch to the included `org-mem` locator so scans stay fast:
+
+```elisp
+(require 'org-relay-org-mem)
+(setq org-relay-locator (org-relay-locator-org-mem))
+```
+
+## Available backends
+
+- [`org-relay-vikunja`](https://github.com/cashpw/org-relay-vikunja) syncs Org
+  TODO headings with Vikunja tasks and project hierarchies
+
+`org-relay` stays backend-agnostic so other task managers, calendars, issue
+trackers, and read-only feeds can plug in through the same protocol.
+
+## How sync works
+
+Sync separates pure data transformations from file and network I/O:
+
+1. Read managed Org headings through the configured locator (matching `:ID:`
+   and `:RELAY_REF:`) and pull remote items from the backend
+2. Convert each Org heading into a canonical `org-relay-item` record and flag
+   integrity issues such as duplicate refs, missing `:ID:` values, or malformed
+   baselines
+3. Run a three-way diff per field in `org-relay-plan-sync` against the hashes
+   saved in `:RELAY_BASE:` (including dual `local/remote` hashes for lossy
+   fields like sanitized tags or bucketed priorities)
+4. Build minimal `org-patch` plists and outbound items lazily, skipping body
+   converters on unchanged items
+5. Verify target buffers are writable and match disk, send remote writes before
+   patching Org locally, reconcile server-mutated fields back into Org, save
+   buffers under `unwind-protect`, and commit disposable `.eld` incremental
+   cursors only after clean runs
+
+## Writing a backend plugin
+
+Backends define a `cl-defstruct` and implement `cl-defgeneric` methods from
+`org-relay-backend.el`. Read-only feeds only need `pull` and `read-only-p`;
+full two-way backends also implement `get`, `create`, `update`, and `delete`:
 
 | Method | Required | Return contract |
-| --- | --- | --- |
+| :--- | :--- | :--- |
 | `org-relay-backend-pull` `(backend cursor)` | Yes | `:cursor-expired` or `(:kind (:full \| :partial \| :delta) :items LIST :deleted-ids LIST :next-cursor ANY)` |
 | `org-relay-backend-get` `(backend remote-id)` | Two-way | `org-relay-item` or `:not-found` |
 | `org-relay-backend-create` `(backend item)` | Two-way | Saved `org-relay-item` with `remote-id` and `revision` |
 | `org-relay-backend-update` `(backend item remote-item changed-fields)` | Two-way | Saved `org-relay-item`, `:conflict`, or `:not-found` |
-| `org-relay-backend-delete` `(backend remote-id &optional revision)` | Two-way | `:ok` (treat 404/410 as `:ok`) |
+| `org-relay-backend-delete` `(backend remote-id &optional revision)` | Two-way | `:ok` (treat HTTP 404/410 as `:ok`) |
 | `org-relay-backend-read-only-p` `(backend)` | Optional | Non-nil for read-only feeds (default `nil`) |
 | `org-relay-backend-list-containers` `(backend)` | Optional | List of `(:id ID :name NAME :parent-id PARENT-OR-NIL ...)` |
 | `org-relay-backend-owned-fields` `(backend)` | Optional | Default synced field symbols (default `'(title status priority tags start due body)`) |
 | `org-relay-backend-supported-statuses` `(backend)` | Optional | Supported status list, `:any`, or `nil` (default `'(:open :done)`) |
 
 Signal `org-relay-source-error` for source-level failures (auth, rate limits,
-unreachable host) and `org-relay-item-error` for single-item failures (400/422
-validation errors).
+unreachable host) and `org-relay-item-error` for single-item failures (such as
+HTTP 400 or 422 validation errors).
+
+## Requirements and repository layout
+
+Core requires GNU Emacs 29.1 or newer, has zero third-party runtime
+dependencies, and installs zero hooks, timers, advice, or file watchers on
+load.
+
+| File | Role |
+| :--- | :--- |
+| `org-relay-backend.el` | Org-agnostic `cl-defgeneric` plugin protocol and error conditions |
+| `org-relay-model.el` | Core structs, timestamp and container-path helpers, default mappers, hashing, and the three-way planner |
+| `org-relay-org.el` | Heading reader, non-interactive patcher, target inserter, remote-delete handler, and default file locator |
+| `org-relay-org-mem.el` | Optional lazy-loaded `org-mem` locator adapter |
+| `org-relay.el` | Configuration options, cursor cache, sync orchestrator, report buffer, and interactive commands |
 
 ## Development
 
