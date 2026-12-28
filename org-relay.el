@@ -1,0 +1,1507 @@
+;;; org-relay.el --- Generic two-way sync middleware for Org-mode -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Cash Prokop-Weaver
+
+;; Author: Cash Prokop-Weaver <cashbweaver@gmail.com>
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "29.1"))
+;; Keywords: outlines, calendar, comm
+;; URL: https://github.com/cashpw/org-relay
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Generic two-way sync middleware connecting Org-mode headings with
+;; external task managers, calendars, issue trackers, and other
+;; property-driven data sources via a small `cl-defgeneric' plugin API.
+;;
+;; Sync runs in five stages:
+;;   1. Read local Org headings via a pluggable locator and pull remote
+;;      records from the backend.
+;;   2. Normalize headings into canonical items and check integrity.
+;;   3. Plan operations via pure 3-way per-field hash diffing.
+;;   4. Build Org patches and outbound remote payloads lazily.
+;;   5. Preflight buffers, execute remote writes before local patches,
+;;      reconcile server-mutated fields with dual-hash baselines, and
+;;      commit disposable sync cursors atomically.
+;;
+;; Loading `org-relay' installs zero hooks, timers, advice, or watchers.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+(require 'org)
+(require 'org-relay-backend)
+(require 'org-relay-model)
+(require 'org-relay-org)
+
+(defvar org-element-use-cache)
+
+;;; Section 1: Customization and configuration helpers
+
+(defgroup org-relay nil
+  "Two-way sync between Org-mode headings and external services."
+  :group 'org
+  :prefix "org-relay-")
+
+(defcustom org-relay-sources nil
+  "List of configured `org-relay-source' structs to synchronize."
+  :type '(repeat sexp)
+  :group 'org-relay)
+
+(defcustom org-relay-locator (org-relay-locator-files)
+  "Locator plist `(:managed FN :by-id FN)' used to find Org headings."
+  :type 'sexp
+  :group 'org-relay)
+
+(defcustom org-relay-conflict-policy :error
+  "Default policy for fields modified differently on both sides.
+May be `:error', `:prefer-local', `:prefer-remote', or a function
+`(FIELD LOCAL REMOTE CTX)' returning `:local', `:remote', or `:error'."
+  :type '(choice (const :tag "Record conflict error" :error)
+                 (const :tag "Prefer local value" :prefer-local)
+                 (const :tag "Prefer remote value" :prefer-remote)
+                 (function :tag "Custom resolver function"))
+  :group 'org-relay)
+
+(defcustom org-relay-remote-delete-policy :unlink
+  "Default action when a linked remote record is deleted.
+May be `:unlink', `:archive', `:delete', or a function `(ENTRY CTX)'
+returning a keyword, an `org-patch' plist, or nil (`:unlink')."
+  :type '(choice (const :tag "Strip sync properties" :unlink)
+                 (const :tag "Unlink then archive subtree" :archive)
+                 (const :tag "Delete subtree" :delete)
+                 (function :tag "Custom handler function"))
+  :group 'org-relay)
+
+(defcustom org-relay-save-buffers :opened-only
+  "Buffer save policy for Org files modified during sync.
+`:opened-only' saves and kills buffers opened solely for sync while
+leaving pre-existing open buffers modified in memory.  `:all' saves
+all modified buffers.  `:never' leaves modified buffers unsaved."
+  :type '(choice (const :tag "Save and kill sync-opened buffers only" :opened-only)
+                 (const :tag "Save all modified buffers" :all)
+                 (const :tag "Never save automatically" :never))
+  :group 'org-relay)
+
+(defcustom org-relay-cursor-file
+  (locate-user-emacs-file "org-relay-cursors.eld")
+  "Path to disposable `.eld' cache storing per-source sync cursors.
+Created only when a backend returns a non-nil `:next-cursor'."
+  :type 'file
+  :group 'org-relay)
+
+(defconst org-relay-report-buffer-name "*org-relay-report*"
+  "Name of the buffer displaying sync reports and dry-run previews.")
+
+(defun org-relay--effective-remote-delete-policy (source)
+  "Return the effective remote-delete policy for SOURCE."
+  (or (org-relay-source-remote-delete-policy source)
+      org-relay-remote-delete-policy
+      :unlink))
+
+(defun org-relay--find-source (source-name)
+  "Find `org-relay-source' named SOURCE-NAME in `org-relay-sources'.
+Signals `user-error' when no matching source is configured."
+  (let* ((sym (if (stringp source-name) (intern source-name) source-name))
+         (found (cl-find-if (lambda (s) (eq (org-relay-source-name s) sym))
+                            org-relay-sources)))
+    (unless found
+      (user-error "Unknown org-relay source: %s" source-name))
+    found))
+
+(defun org-relay--read-source-name (prompt)
+  "Prompt interactively with PROMPT for a configured source symbol."
+  (unless org-relay-sources
+    (user-error "No sources configured in `org-relay-sources'"))
+  (if (= (length org-relay-sources) 1)
+      (org-relay-source-name (car org-relay-sources))
+    (intern
+     (completing-read
+      prompt
+      (mapcar (lambda (s) (symbol-name (org-relay-source-name s)))
+              org-relay-sources)
+      nil t))))
+
+(defun org-relay--canonical-path (path)
+  "Return canonical expanded path for PATH, resolving existing symlinks."
+  (when (and (stringp path) (not (string-empty-p path)))
+    (let ((exp (expand-file-name path)))
+      (cond
+       ((file-exists-p exp)
+        (file-truename exp))
+       ((when-let* ((dir (file-name-directory exp)))
+          (file-exists-p dir))
+        (expand-file-name (file-name-nondirectory exp)
+                          (file-truename (file-name-directory exp))))
+       (t exp)))))
+
+(defun org-relay--error-record (scope err &optional op)
+  "Convert signaled condition ERR into a report error plist for SCOPE and OP."
+  (let* ((data (cdr err))
+         (msg (if (and (consp data) (stringp (car data)))
+                  (car data)
+                (error-message-string err)))
+         (detail (when (and (consp data) (stringp (car data)))
+                   (cdr data))))
+    (list :scope scope
+          :message msg
+          :op op
+          :detail detail)))
+
+(defun org-relay--format-integrity-error (detail)
+  "Format Stage 2 integrity error DETAIL plist into a human message."
+  (let ((reason (plist-get detail :reason))
+        (title (or (plist-get detail :title) "<untitled>"))
+        (ref (plist-get detail :ref)))
+    (pcase reason
+      (:duplicate-ref
+       (format "Duplicate :RELAY_REF: `%s' on heading \"%s\"" ref title))
+      (:duplicate-id
+       (format "Duplicate :ID: `%s' on heading \"%s\""
+               (plist-get detail :id) title))
+      (:missing-id
+       (format "Missing :ID: on linked heading \"%s\" (%s)" title ref))
+      (:malformed-ref
+       (format "Malformed :RELAY_REF: `%s' on heading \"%s\"" ref title))
+      (:malformed-base
+       (format "Malformed :RELAY_BASE: on heading \"%s\" (%s)" title ref))
+      (_
+       (format "Integrity error (%S) on heading \"%s\"" reason title)))))
+
+;;; Section 2: Disposable `.eld' cursor cache
+
+(defun org-relay--read-cursors ()
+  "Read the cursor alist from `org-relay-cursor-file', or return nil."
+  (when (and (stringp org-relay-cursor-file)
+             (file-exists-p org-relay-cursor-file))
+    (condition-case err
+        (with-temp-buffer
+          (insert-file-contents org-relay-cursor-file)
+          (goto-char (point-min))
+          (if (eobp)
+              nil
+            (let ((data (read (current-buffer))))
+              (if (and (proper-list-p data)
+                       (cl-every #'consp data))
+                  data
+                (display-warning
+                 'org-relay
+                 (format "Ignoring malformed cursor file %s"
+                         org-relay-cursor-file)
+                 :warning)
+                nil))))
+      (error
+       (display-warning
+        'org-relay
+        (format "Ignoring unreadable cursor file %s: %s"
+                org-relay-cursor-file (error-message-string err))
+        :warning)
+       nil))))
+
+(defun org-relay--write-cursor (source-name cursor)
+  "Atomically save CURSOR for SOURCE-NAME in `org-relay-cursor-file'.
+Does nothing and never creates `org-relay-cursor-file' when CURSOR is nil."
+  (when (and cursor (stringp org-relay-cursor-file))
+    (let* ((file (expand-file-name org-relay-cursor-file))
+           (dir (file-name-directory file))
+           (existing (org-relay--read-cursors))
+           (updated (cons (cons source-name cursor)
+                          (cl-remove source-name existing
+                                     :key #'car :test #'eq)))
+           (tmp nil)
+           (renamed nil))
+      (when (and dir (not (file-directory-p dir)))
+        (make-directory dir t))
+      (unwind-protect
+          (progn
+            (setq tmp (make-temp-file
+                       (expand-file-name ".org-relay-cursors-" dir)))
+            (let ((print-length nil)
+                  (print-level nil)
+                  (print-circle nil))
+              (with-temp-file tmp
+                (prin1 updated (current-buffer))
+                (insert "\n")))
+            (rename-file tmp file t)
+            (setq renamed t))
+        (when (and tmp (not renamed) (file-exists-p tmp))
+          (ignore-errors (delete-file tmp)))))))
+
+;;; Section 3: Stage 1 reading, pull, and target checks
+
+(defun org-relay--goto-hit-in-buffer (hit)
+  "Move point to heading described by locator HIT in the current buffer.
+Return non-nil when a heading is located, or nil otherwise."
+  (let ((pos (plist-get hit :pos))
+        (id (plist-get hit :id))
+        (found nil))
+    (when (and (integerp pos)
+               (>= pos (point-min))
+               (<= pos (point-max)))
+      (goto-char pos)
+      (unless (org-before-first-heading-p)
+        (org-back-to-heading t)
+        (if (or (null id)
+                (equal (org-entry-get (point) "ID" nil) id))
+            (setq found (point)))))
+    (when (and (not found) (stringp id) (not (string-blank-p id)))
+      (setq found (org-relay-org--goto-id-in-buffer id)))
+    found))
+
+(defun org-relay--read-managed-entries (source locator)
+  "Read all headings returned by LOCATOR's `:managed' for SOURCE.
+Return `(ENTRIES ENTRY-HITS MANAGED-FILES)' where ENTRY-HITS maps
+each `org-relay-entry' (`eq') to its locator hit plist and
+MANAGED-FILES is a hash table of canonical file paths."
+  (let* ((managed-fn (and (listp locator) (plist-get locator :managed)))
+         (hits (progn
+                 (unless (functionp managed-fn)
+                   (signal 'org-relay-source-error
+                           (list "Invalid `org-relay-locator': missing `:managed' function"
+                                 :reason :invalid-locator)))
+                 (funcall managed-fn source)))
+         (count (length hits))
+         (results (make-vector count nil))
+         (entry-hits (make-hash-table :test #'eq))
+         (managed-files (make-hash-table :test #'equal))
+         (disk-groups (make-hash-table :test #'equal))
+         (disk-order nil)
+         (idx 0))
+    (dolist (hit hits)
+      (when-let* ((raw-file (plist-get hit :file))
+                  (tn (org-relay--canonical-path raw-file)))
+        (puthash tn t managed-files)
+        (let ((norm-hit (list :file tn
+                              :id (plist-get hit :id)
+                              :pos (plist-get hit :pos))))
+          (if-let* ((buf (find-buffer-visiting tn)))
+              (with-current-buffer buf
+                (save-excursion
+                  (org-with-wide-buffer
+                    (when (org-relay--goto-hit-in-buffer norm-hit)
+                      (let ((entry (org-relay-org--read-entry-at-point)))
+                        (setf (org-relay-entry-file entry) tn)
+                        (aset results idx entry)
+                        (puthash entry norm-hit entry-hits))))))
+            (unless (gethash tn disk-groups)
+              (push tn disk-order))
+            (push (cons idx norm-hit) (gethash tn disk-groups)))))
+      (setq idx (1+ idx)))
+    (when disk-order
+      (let ((read-buf (generate-new-buffer " *org-relay-read*")))
+        (unwind-protect
+            (with-current-buffer read-buf
+              (let ((org-inhibit-startup t)
+                    (org-element-use-cache nil))
+                (delay-mode-hooks (org-mode))
+                (dolist (tn (nreverse disk-order))
+                  (when (file-exists-p tn)
+                    (erase-buffer)
+                    (insert-file-contents tn)
+                    (dolist (pair (nreverse (gethash tn disk-groups)))
+                      (let ((hit-idx (car pair))
+                            (norm-hit (cdr pair)))
+                        (when (org-relay--goto-hit-in-buffer norm-hit)
+                          (let ((entry (org-relay-org--read-entry-at-point)))
+                            (setf (org-relay-entry-file entry) tn)
+                            (aset results hit-idx entry)
+                            (puthash entry norm-hit entry-hits)))))))))
+          (when (buffer-live-p read-buf)
+            (kill-buffer read-buf)))))
+    (let ((entries nil))
+      (dotimes (i count)
+        (when-let* ((e (aref results i)))
+          (push e entries)))
+      (list (nreverse entries) entry-hits managed-files))))
+
+(defun org-relay--compute-scanned-files (source locator managed-files)
+  "Return hash table of canonical file paths scanned for SOURCE under LOCATOR.
+Uses MANAGED-FILES from Stage 1 plus open Org buffers, and for built-in
+locators includes static `:target' and `(org-agenda-files t nil)'."
+  (let ((scanned (make-hash-table :test #'equal))
+        (by-id (and (listp locator) (plist-get locator :by-id))))
+    (maphash (lambda (k _v) (puthash k t scanned)) managed-files)
+    (dolist (buf (buffer-list))
+      (when-let* ((raw-file (buffer-file-name buf)))
+        (when (and (not (org-relay-org--sync-conflict-file-p raw-file))
+                   (with-current-buffer buf (derived-mode-p 'org-mode)))
+          (when-let* ((tn (org-relay--canonical-path raw-file)))
+            (puthash tn t scanned)))))
+    (when (memq by-id '(org-relay-org--by-id-default
+                        org-relay-org-mem--by-id))
+      (when-let* ((sf (org-relay-org--static-target-file source))
+                  (tn (org-relay--canonical-path sf)))
+        (puthash tn t scanned))
+      (dolist (af (org-agenda-files t nil))
+        (when (and (stringp af) (not (file-directory-p af)))
+          (when-let* ((tn (org-relay--canonical-path af)))
+            (puthash tn t scanned)))))
+    scanned))
+
+(defun org-relay--pull-with-retry (backend source-name cursor)
+  "Pull from BACKEND for SOURCE-NAME using CURSOR, retrying once if expired.
+Signals `org-relay-source-error' if a second `:cursor-expired' occurs."
+  (let ((res (org-relay-backend-pull backend cursor)))
+    (when (eq res :cursor-expired)
+      (setq res (org-relay-backend-pull backend nil))
+      (when (eq res :cursor-expired)
+        (signal 'org-relay-source-error
+                (list (format "Source `%s' returned :cursor-expired after retry"
+                              source-name)
+                      :reason :cursor-expired
+                      :source source-name))))
+    (unless (and (listp res) (zerop (% (length res) 2)))
+      (signal 'org-relay-source-error
+              (list (format "Source `%s' pull returned invalid result: %S"
+                            source-name res)
+                    :reason :invalid-pull-result
+                    :source source-name)))
+    res))
+
+(defun org-relay--fetch-missing-active
+    (entries remote-items deleted-ids pull-kind ctx)
+  "Resolve missing active ENTRIES via `get' under `:partial' or `:delta'.
+REMOTE-ITEMS, DELETED-IDS, PULL-KIND, and CTX are from Stage 1.
+Return `(REMOTE-ITEMS DELETED-IDS ITEM-ERRORS)'."
+  (if (eq pull-kind :full)
+      (list remote-items deleted-ids nil)
+    (let* ((source (plist-get ctx :source))
+           (source-name (org-relay-source-name source))
+           (backend (org-relay-source-backend source))
+           (remote-set (make-hash-table :test #'equal))
+           (deleted-set (make-hash-table :test #'equal))
+           (ref-counts (make-hash-table :test #'equal))
+           (id-counts (make-hash-table :test #'equal))
+           (fetched (make-hash-table :test #'equal))
+           (extra-remote nil)
+           (extra-deleted nil)
+           (item-errors nil))
+      (dolist (ritem remote-items)
+        (when-let* ((rid (org-relay-item-remote-id ritem)))
+          (puthash rid t remote-set)))
+      (dolist (did deleted-ids)
+        (puthash did t deleted-set))
+      (dolist (entry entries)
+        (when-let* ((parsed (org-relay--parse-ref
+                             (org-relay-entry-prop entry "RELAY_REF"))))
+          (when (eq (car parsed) source-name)
+            (puthash (cdr parsed) (1+ (gethash (cdr parsed) ref-counts 0))
+                     ref-counts)))
+        (when-let* ((id (org-relay-entry-prop entry "ID")))
+          (unless (string-blank-p id)
+            (puthash id (1+ (gethash id id-counts 0)) id-counts))))
+      (dolist (entry entries)
+        (when-let* ((parsed (org-relay--parse-ref
+                             (org-relay-entry-prop entry "RELAY_REF")))
+                    (id (org-relay-entry-prop entry "ID")))
+          (when (eq (car parsed) source-name)
+            (let ((rid (cdr parsed)))
+              (when (and (= (gethash rid ref-counts 0) 1)
+                         (not (string-blank-p id))
+                         (= (gethash id id-counts 0) 1)
+                         (not (gethash rid remote-set))
+                         (not (gethash rid deleted-set))
+                         (not (gethash rid fetched))
+                         (org-relay--entry-needs-get-p entry pull-kind ctx))
+                (puthash rid t fetched)
+                (condition-case err
+                    (let ((got (org-relay-backend-get backend rid)))
+                      (cond
+                       ((eq got :not-found)
+                        (puthash rid t deleted-set)
+                        (push rid extra-deleted))
+                       ((org-relay-item-p got)
+                        (puthash rid t remote-set)
+                        (push got extra-remote))))
+                  (org-relay-item-error
+                   (push (org-relay--error-record :item err nil)
+                         item-errors))))))))
+      (list (append remote-items (nreverse extra-remote))
+            (append deleted-ids (nreverse extra-deleted))
+            (nreverse item-errors)))))
+
+(defun org-relay--resolve-target (source item ctx)
+  "Resolve `:target' specification of SOURCE for ITEM under CTX."
+  (let ((target (org-relay-source-target source)))
+    (if (functionp target)
+        (funcall target item ctx)
+      target)))
+
+(defun org-relay--target-file-path (target locator)
+  "Return canonical file path for resolved TARGET using LOCATOR, or nil."
+  (cond
+   ((stringp target)
+    (org-relay--canonical-path target))
+   ((and (listp target) (plist-member target :file))
+    (when-let* ((f (plist-get target :file)))
+      (org-relay--canonical-path f)))
+   ((and (listp target) (plist-member target :id))
+    (when-let* ((id (plist-get target :id))
+                (by-id (or (and (listp locator) (plist-get locator :by-id))
+                           #'org-relay-org--by-id-default))
+                (f (and (stringp id) (not (string-empty-p id))
+                        (funcall by-id id))))
+      (org-relay--canonical-path f)))
+   (t nil)))
+
+(defun org-relay--check-import-targets (ops source ctx locator scanned-files)
+  "Check `:import' targets in OPS against SCANNED-FILES for SOURCE and CTX.
+LOCATOR resolves `:id' targets.  Return a list of warning strings."
+  (let ((warned (make-hash-table :test #'equal))
+        (warnings nil))
+    (dolist (op ops)
+      (when (eq (org-relay-op-kind op) :import)
+        (let* ((target (condition-case nil
+                           (org-relay--resolve-target
+                            source (org-relay-op-remote-item op) ctx)
+                         (error nil)))
+               (file (org-relay--target-file-path target locator)))
+          (when (and file
+                     (not (gethash file scanned-files))
+                     (not (gethash file warned)))
+            (puthash file t warned)
+            (push (format
+                   "Import target file %s was not scanned by locator `:managed'"
+                   file)
+                  warnings)))))
+    (nreverse warnings)))
+
+;;; Section 4: Stage 5 execution, post-write reconciliation, and 412 retry
+
+(defun org-relay--resolve-container-id (spec containers keep-unknown)
+  "Resolve container SPEC against CONTAINERS by ID or unambiguous name.
+When KEEP-UNKNOWN is non-nil (or CONTAINERS is nil), return SPEC
+verbatim if it does not match any container in CONTAINERS."
+  (when (and (stringp spec) (not (string-empty-p spec)))
+    (if (null containers)
+        spec
+      (or (when (cl-some (lambda (c) (equal (plist-get c :id) spec))
+                         containers)
+            spec)
+          (let ((by-name (cl-remove-if-not
+                          (lambda (c) (equal (plist-get c :name) spec))
+                          containers)))
+            (when (= (length by-name) 1)
+              (plist-get (car by-name) :id)))
+          (when keep-unknown spec)))))
+
+(defun org-relay--prompt-container (containers ctx)
+  "Prompt interactively to select a container from CONTAINERS under CTX.
+Displays full `org-relay-container-path' hierarchy labels."
+  (let ((label-counts (make-hash-table :test #'equal))
+        (entries nil)
+        (choices nil))
+    (dolist (c containers)
+      (let* ((id (plist-get c :id))
+             (path (org-relay-container-path id ctx))
+             (base-label (if path
+                             (string-join path " > ")
+                           (or (plist-get c :name) id))))
+        (puthash base-label (1+ (gethash base-label label-counts 0))
+                 label-counts)
+        (push (cons base-label id) entries)))
+    (dolist (pair (nreverse entries))
+      (let* ((lbl (car pair))
+             (id (cdr pair))
+             (final (if (> (gethash lbl label-counts 0) 1)
+                        (format "%s (%s)" lbl id)
+                      lbl)))
+        (push (cons final id) choices)))
+    (setq choices (nreverse choices))
+    (let ((picked (completing-read "Container: "
+                                   (mapcar #'car choices)
+                                   nil t)))
+      (cdr (assoc picked choices)))))
+
+(defun org-relay--select-container-for-export
+    (source entry local-item ctx &optional explicit-id allow-prompt force-prompt)
+  "Choose container ID for exporting ENTRY / LOCAL-ITEM under SOURCE and CTX.
+Follows precedence: EXPLICIT-ID > LOCAL-ITEM `container-id' >
+`:default-container' > prompt (only when ALLOW-PROMPT and `:containers'
+are non-nil) > nil.  FORCE-PROMPT jumps straight to the prompt when
+EXPLICIT-ID is nil and `:containers' is non-nil."
+  (let ((containers (plist-get ctx :containers)))
+    (cond
+     (explicit-id
+      (org-relay--resolve-container-id explicit-id containers t))
+     ((and force-prompt allow-prompt containers)
+      (org-relay--prompt-container containers ctx))
+     ((org-relay-item-container-id local-item)
+      (org-relay-item-container-id local-item))
+     (t
+      (let* ((dc (org-relay-source-default-container source))
+             (dc-raw (if (functionp dc) (funcall dc entry ctx) dc))
+             (dc-id (org-relay--resolve-container-id dc-raw containers nil)))
+        (or dc-id
+            (when (and allow-prompt containers)
+              (org-relay--prompt-container containers ctx))))))))
+
+(defun org-relay--reconcile-post-write
+    (source ctx entry sent-item saved-item pull-fields
+            &optional extra-org-patch write-ref prior-baseline)
+  "Reconcile SAVED-ITEM back to heading at point and update `:RELAY_BASE:'.
+SOURCE and CTX supply mappers and owned fields.  ENTRY is the heading
+snapshot prior to patching (nil on `:import').  When SENT-ITEM is
+non-nil, appends server-mutated non-lossy owned fields to PULL-FIELDS.
+Applies EXTRA-ORG-PATCH when precomputed, writes `:RELAY_REF:' when
+WRITE-REF is non-nil, re-reads and re-runs `:entry->item' on the
+patched heading, and writes dual-hash `:RELAY_BASE:' preserving any
+unpulled read-only fields from PRIOR-BASELINE."
+  (let* ((backend (org-relay-source-backend source))
+         (owned (org-relay--effective-owned-fields source))
+         (supported (org-relay-backend-supported-statuses backend))
+         (map (org-relay-source-map source))
+         (has-body-conv (or (plist-get map :body-to-remote)
+                            (plist-get map :body-to-org)))
+         (entry->item (or (org-relay-source-entry->item source)
+                          #'org-relay-default-entry->item))
+         (item->patch (or (org-relay-source-item->patch source)
+                          #'org-relay-default-item->patch))
+         (final-pull (copy-sequence pull-fields)))
+    (when sent-item
+      (dolist (field owned)
+        (unless (or (memq field final-pull)
+                    (and (eq field 'body) has-body-conv))
+          (let ((sh (org-relay--hash-field
+                     field (org-relay-item-field saved-item field) supported))
+                (th (org-relay--hash-field
+                     field (org-relay-item-field sent-item field) supported)))
+            (unless (equal sh th)
+              (setq final-pull (append final-pull (list field))))))))
+    (let ((patch
+           (cond
+            ((and extra-org-patch (null sent-item) (null final-pull))
+             extra-org-patch)
+            ((or final-pull (and entry (not (org-relay-entry-archived-p entry))))
+             (funcall item->patch saved-item entry final-pull ctx))
+            (t nil))))
+      (when patch
+        (org-relay-org--apply-patch-at-point patch)))
+    (when write-ref
+      (org-relay-org--write-sync-props write-ref nil))
+    (let* ((patched-entry (org-relay-org--read-entry-at-point))
+           (final-local (funcall entry->item patched-entry ctx))
+           (ro-spec (if (org-relay-backend-read-only-p backend)
+                        :all
+                      (org-relay-item-read-only-fields saved-item)))
+           (preserved
+            (when prior-baseline
+              (cl-remove-if-not
+               (lambda (f)
+                 (and (org-relay--field-read-only-p f ro-spec)
+                      (not (memq f final-pull))
+                      (assq f prior-baseline)))
+               owned)))
+           (new-base (org-relay--compute-baseline
+                      final-local saved-item owned supported
+                      prior-baseline preserved))
+           (new-base-str (org-relay--format-baseline new-base))
+           (old-base-str (org-relay-entry-prop patched-entry "RELAY_BASE")))
+      (when (or write-ref (not (equal new-base-str old-base-str)))
+        (org-relay-org--write-sync-props write-ref new-base-str)))))
+
+(defun org-relay--record-touched (buf touched-box)
+  "Record live buffer BUF in mutable cons cell TOUCHED-BOX."
+  (when (and buf (buffer-live-p buf) (not (memq buf (car touched-box))))
+    (push buf (car touched-box)))
+  buf)
+
+(defun org-relay--open-entry-buffer (file touched-box)
+  "Open or reuse Org buffer visiting FILE and record it in TOUCHED-BOX.
+Checks `find-buffer-visiting' first so externally modified open files
+reach `org-relay-org--preflight-buffer' without prompting to reread."
+  (let ((buf (or (find-buffer-visiting file)
+                 (org-relay-org--open-target-file file))))
+    (org-relay--record-touched buf touched-box)))
+
+(defun org-relay--locate-entry-for-edit
+    (entry entry-hits export-markers touched-box)
+  "Locate ENTRY for Stage 5 editing and return `(BUFFER . POS)'.
+Uses EXPORT-MARKERS first, then ENTRY's `:file' with `:ID:' or hit
+`:pos' from ENTRY-HITS.  Records opened buffers in TOUCHED-BOX."
+  (if-let* ((m (and export-markers (gethash entry export-markers))))
+      (let ((buf (marker-buffer m)))
+        (unless (and buf (buffer-live-p buf))
+          (signal 'org-relay-item-error
+                  (list "Anchored export marker buffer is no longer live"
+                        :reason :heading-not-found)))
+        (org-relay--record-touched buf touched-box)
+        (cons buf (marker-position m)))
+    (let* ((hit (and entry-hits (gethash entry entry-hits)))
+           (file (or (org-relay-entry-file entry) (plist-get hit :file))))
+      (unless (and (stringp file) (not (string-empty-p file)))
+        (signal 'org-relay-item-error
+                (list "Cannot locate heading: missing file path"
+                      :reason :heading-not-found)))
+      (let ((buf (org-relay--open-entry-buffer file touched-box))
+            (id (org-relay-entry-prop entry "ID"))
+            (pos (plist-get hit :pos)))
+        (with-current-buffer buf
+          (save-excursion
+            (org-with-wide-buffer
+              (let ((found
+                     (or (when (and id (not (string-blank-p id)))
+                           (org-relay-org--goto-id-in-buffer id))
+                         (when (and (integerp pos)
+                                    (>= pos (point-min))
+                                    (<= pos (point-max)))
+                           (goto-char pos)
+                           (unless (org-before-first-heading-p)
+                             (org-back-to-heading t)
+                             (point))))))
+                (unless found
+                  (signal 'org-relay-item-error
+                          (list (format "Heading not found in %s (id=%s)"
+                                        file (or id "nil"))
+                                :reason :heading-not-found
+                                :file file
+                                :id id)))
+                (cons buf found)))))))))
+
+(defun org-relay--make-mid-flight-conflict (op reason)
+  "Create a `:conflict' `org-relay-op' from OP for Stage 5 failure REASON."
+  (let* ((local-item (org-relay-op-local-item op))
+         (push-fields (org-relay-op-push-fields op)))
+    (org-relay-op-create
+     :kind :conflict
+     :entry (org-relay-op-entry op)
+     :local-item local-item
+     :remote-item (org-relay-op-remote-item op)
+     :push-fields push-fields
+     :pull-fields (org-relay-op-pull-fields op)
+     :conflicts (mapcar (lambda (f)
+                          (list f
+                                (and local-item
+                                     (org-relay-item-field local-item f))
+                                reason))
+                        (or push-fields '(revision)))
+     :warnings (org-relay-op-warnings op))))
+
+(defun org-relay--apply-remote-delete-tracking (buf pos entry source ctx touched-box)
+  "Apply `:remote-delete-policy' at BUF POS for ENTRY under SOURCE and CTX.
+Records any archive buffers opened during execution into TOUCHED-BOX."
+  (let ((before (copy-sequence (buffer-list))))
+    (with-current-buffer buf
+      (save-excursion
+        (org-with-wide-buffer
+          (goto-char pos)
+          (org-relay-org--apply-remote-delete
+           (org-relay--effective-remote-delete-policy source)
+           entry ctx))))
+    (dolist (b (buffer-list))
+      (when (and (not (memq b before))
+                 (buffer-live-p b)
+                 (buffer-file-name b))
+        (org-relay--record-touched b touched-box)))))
+
+(defun org-relay--execute-update-at (op buf pos ctx touched-box retry-remaining)
+  "Execute `:update' OP at BUF POS under CTX with RETRY-REMAINING 412 retries.
+TOUCHED-BOX tracks buffers touched by remote-delete archive actions.
+Return `(:applied OP)', `(:conflict CONFLICT-OP)', or `(:noop OP)'."
+  (let* ((source (plist-get ctx :source))
+         (backend (org-relay-source-backend source))
+         (entry (org-relay-op-entry op))
+         (local-item (org-relay-op-local-item op))
+         (remote-item (org-relay-op-remote-item op))
+         (remote-id (org-relay-item-remote-id remote-item))
+         (push-fields (org-relay-op-push-fields op))
+         (pull-fields (org-relay-op-pull-fields op))
+         (prior-base (org-relay--parse-baseline
+                      (org-relay-entry-prop entry "RELAY_BASE"))))
+    (org-relay-org--preflight-buffer buf)
+    (if (null push-fields)
+        (progn
+          (with-current-buffer buf
+            (save-excursion
+              (org-with-wide-buffer
+                (goto-char pos)
+                (org-relay--reconcile-post-write
+                 source ctx entry nil remote-item pull-fields
+                 (org-relay-op-org-patch op) nil
+                 (unless (eq prior-base :malformed) prior-base)))))
+          (list :applied op))
+      (let* ((sent-item (org-relay--overlay-item
+                         local-item remote-item push-fields ctx))
+             (res (org-relay-backend-update
+                   backend sent-item remote-item push-fields)))
+        (cond
+         ((org-relay-item-p res)
+          (with-current-buffer buf
+            (save-excursion
+              (org-with-wide-buffer
+                (goto-char pos)
+                (org-relay--reconcile-post-write
+                 source ctx entry sent-item res pull-fields
+                 nil nil
+                 (unless (eq prior-base :malformed) prior-base)))))
+          (list :applied op))
+         ((eq res :not-found)
+          (list :conflict (org-relay--make-mid-flight-conflict op :not-found)))
+         ((eq res :conflict)
+          (if (<= retry-remaining 0)
+              (list :conflict
+                    (org-relay--make-mid-flight-conflict op :etag-conflict))
+            (let ((fresh (org-relay-backend-get backend remote-id)))
+              (if (eq fresh :not-found)
+                  (let* ((cur-entry
+                          (with-current-buffer buf
+                            (save-excursion
+                              (org-with-wide-buffer
+                                (goto-char pos)
+                                (org-relay-org--read-entry-at-point)))))
+                         (owned (org-relay--effective-owned-fields source))
+                         (supported (org-relay-backend-supported-statuses backend))
+                         (entry->item (or (org-relay-source-entry->item source)
+                                          #'org-relay-default-entry->item))
+                         (cur-local (funcall entry->item cur-entry ctx))
+                         (cur-base (org-relay--parse-baseline
+                                    (org-relay-entry-prop cur-entry "RELAY_BASE"))))
+                    (if (and cur-base
+                             (not (eq cur-base :malformed))
+                             (not (org-relay--local-dirty-p
+                                   cur-local cur-base owned supported)))
+                        (progn
+                          (org-relay--apply-remote-delete-tracking
+                           buf pos cur-entry source ctx touched-box)
+                          (list :applied
+                                (org-relay-op-create
+                                 :kind :remote-deleted
+                                 :entry cur-entry
+                                 :local-item cur-local)))
+                      (list :conflict
+                            (org-relay--make-mid-flight-conflict
+                             op :not-found))))
+                (let* ((replan (org-relay-plan-sync
+                                (list entry) (list fresh) nil ctx :full))
+                       (next-op (car replan)))
+                  (pcase (and next-op (org-relay-op-kind next-op))
+                    (:update
+                     (org-relay--execute-update-at
+                      next-op buf pos ctx touched-box (1- retry-remaining)))
+                    (:conflict
+                     (list :conflict next-op))
+                    (:noop
+                     (list :noop next-op))
+                    (_
+                     (list :conflict
+                           (org-relay--make-mid-flight-conflict
+                            op :etag-conflict)))))))))
+         (t
+          (signal 'org-relay-item-error
+                  (list (format "Unexpected backend update result: %S" res)
+                        :reason :invalid-update-result
+                        :remote-id remote-id))))))))
+
+(defun org-relay--execute-export-at
+    (entry local-item buf pos ctx &optional explicit-container
+           allow-prompt force-prompt)
+  "Export unlinked heading ENTRY / LOCAL-ITEM at BUF POS under CTX.
+EXPLICIT-CONTAINER, ALLOW-PROMPT, and FORCE-PROMPT control container
+selection.  Return the saved `org-relay-item'."
+  (let* ((source (plist-get ctx :source))
+         (source-name (org-relay-source-name source))
+         (backend (org-relay-source-backend source))
+         (owned (org-relay--effective-owned-fields source)))
+    (when (org-relay-backend-read-only-p backend)
+      (signal 'org-relay-source-error
+              (list (format "Source `%s' backend is read-only" source-name)
+                    :reason :unsupported
+                    :source source-name)))
+    (org-relay-org--preflight-buffer buf)
+    (let* ((cid (org-relay--select-container-for-export
+                 source entry local-item ctx
+                 explicit-container allow-prompt force-prompt))
+           (prepared (let ((copy (org-relay-item-copy local-item)))
+                       (when cid
+                         (setf (org-relay-item-container-id copy) cid))
+                       copy))
+           (sent-item (org-relay--overlay-item prepared nil owned ctx))
+           (saved-item (org-relay-backend-create backend sent-item)))
+      (unless (and (org-relay-item-p saved-item)
+                   (stringp (org-relay-item-remote-id saved-item))
+                   (not (string-empty-p (org-relay-item-remote-id saved-item))))
+        (signal 'org-relay-item-error
+                (list "Backend `create' returned item without valid `remote-id'"
+                      :reason :invalid-create-result)))
+      (let ((ref (org-relay--format-ref
+                  source-name (org-relay-item-remote-id saved-item))))
+        (with-current-buffer buf
+          (save-excursion
+            (org-with-wide-buffer
+              (goto-char pos)
+              (org-relay--reconcile-post-write
+               source ctx entry sent-item saved-item nil nil ref nil)))))
+      saved-item)))
+
+(defun org-relay--execute-import (op ctx locator touched-box)
+  "Execute `:import' OP under CTX using LOCATOR, tracking buffers in TOUCHED-BOX."
+  (let* ((source (plist-get ctx :source))
+         (source-name (org-relay-source-name source))
+         (owned (org-relay--effective-owned-fields source))
+         (item->patch (or (org-relay-source-item->patch source)
+                          #'org-relay-default-item->patch))
+         (remote-item (org-relay-op-remote-item op))
+         (target (org-relay--resolve-target source remote-item ctx))
+         (target-file (org-relay--target-file-path target locator)))
+    ;; Preflight if target file is already open in a live buffer.
+    (when-let* ((open-buf (and target-file (find-buffer-visiting target-file))))
+      (org-relay-org--preflight-buffer open-buf))
+    (let* ((patch (funcall item->patch remote-item nil owned ctx))
+           (marker (org-relay-org--insert-heading target patch locator))
+           (buf (marker-buffer marker)))
+      (unwind-protect
+          (progn
+            (org-relay--record-touched buf touched-box)
+            (let ((ref (org-relay--format-ref
+                        source-name (org-relay-item-remote-id remote-item))))
+              (with-current-buffer buf
+                (save-excursion
+                  (org-with-wide-buffer
+                    (goto-char marker)
+                    (org-relay--reconcile-post-write
+                     source ctx nil nil remote-item nil nil ref nil)))))
+            (list :applied op))
+        (when (markerp marker)
+          (set-marker marker nil))))))
+
+(defun org-relay--execute-op
+    (op ctx locator entry-hits export-markers touched-box)
+  "Execute a single planned `org-relay-op' OP under CTX.
+LOCATOR, ENTRY-HITS, EXPORT-MARKERS, and TOUCHED-BOX provide heading
+location and buffer lifecycle tracking.  Return nil for non-actionable
+ops, or a status plist `(:applied OP)' / `(:conflict OP)' / `(:noop OP)'."
+  (pcase (org-relay-op-kind op)
+    (:update
+     (let* ((loc (org-relay--locate-entry-for-edit
+                  (org-relay-op-entry op) entry-hits export-markers touched-box)))
+       (org-relay--execute-update-at
+        op (car loc) (cdr loc) ctx touched-box 1)))
+    (:export
+     (let* ((entry (org-relay-op-entry op))
+            (loc (org-relay--locate-entry-for-edit
+                  entry entry-hits export-markers touched-box)))
+       (org-relay--execute-export-at
+        entry (org-relay-op-local-item op) (car loc) (cdr loc) ctx)
+       (list :applied op)))
+    (:import
+     (org-relay--execute-import op ctx locator touched-box))
+    (:remote-deleted
+     (let* ((entry (org-relay-op-entry op))
+            (loc (org-relay--locate-entry-for-edit
+                  entry entry-hits export-markers touched-box))
+            (buf (car loc))
+            (pos (cdr loc)))
+       (org-relay-org--preflight-buffer buf)
+       (org-relay--apply-remote-delete-tracking
+        buf pos entry (plist-get ctx :source) ctx touched-box)
+       (list :applied op)))
+    (_ nil)))
+
+;;; Section 5: Batch orchestrator and report buffer UI
+
+(defun org-relay--anchor-export-markers (ops entry-hits touched-box)
+  "Anchor unlinked `:export' locator `:pos' hits in OPS as live markers.
+ENTRY-HITS maps entries to locator hits; TOUCHED-BOX records buffers
+opened for anchoring.  Return a hash table mapping entry (`eq') to marker."
+  (let ((markers (make-hash-table :test #'eq)))
+    (dolist (op ops)
+      (when (eq (org-relay-op-kind op) :export)
+        (let* ((entry (org-relay-op-entry op))
+               (id (org-relay-entry-prop entry "ID"))
+               (hit (gethash entry entry-hits))
+               (file (or (org-relay-entry-file entry) (plist-get hit :file)))
+               (pos (plist-get hit :pos)))
+          (when (and (or (null id) (string-blank-p id))
+                     (stringp file)
+                     (integerp pos))
+            (let ((buf (org-relay--open-entry-buffer file touched-box)))
+              (with-current-buffer buf
+                (save-excursion
+                  (org-with-wide-buffer
+                    (when (and (>= pos (point-min)) (<= pos (point-max)))
+                      (goto-char pos)
+                      (unless (org-before-first-heading-p)
+                        (org-back-to-heading t)
+                        (puthash entry (point-marker) markers)))))))))))
+    markers))
+
+(defun org-relay--run-source (source &optional dry-run full)
+  "Run the 5-stage sync pipeline for SOURCE and return a report plist.
+When DRY-RUN is non-nil, stops after planning without mutating remote
+records, Org buffers, or cursors.  When FULL is non-nil, bypasses any
+saved sync cursor."
+  (let* ((source-name (org-relay-source-name source))
+         (backend (org-relay-source-backend source))
+         (locator org-relay-locator)
+         (pre-existing (copy-sequence (buffer-list)))
+         (ops nil)
+         (applied nil)
+         (conflicts nil)
+         (errors nil)
+         (warnings nil)
+         (unsaved-buffers nil)
+         (current-op nil)
+         (next-cursor nil)
+         (completed-normally nil))
+    (condition-case err
+        (let* ((containers (org-relay-backend-list-containers backend))
+               (ctx (list :source source :containers containers))
+               (cursor (unless full
+                         (alist-get source-name (org-relay--read-cursors))))
+               (pull-res (org-relay--pull-with-retry backend source-name cursor))
+               (pull-kind (or (plist-get pull-res :kind) :full))
+               (remote-items (plist-get pull-res :items))
+               (deleted-ids (plist-get pull-res :deleted-ids))
+               (_set-next (setq next-cursor (plist-get pull-res :next-cursor)))
+               (read-res (org-relay--read-managed-entries source locator))
+               (entries (nth 0 read-res))
+               (entry-hits (nth 1 read-res))
+               (managed-files (nth 2 read-res))
+               (scanned-files (org-relay--compute-scanned-files
+                               source locator managed-files))
+               (fetch-res (org-relay--fetch-missing-active
+                           entries remote-items deleted-ids pull-kind ctx))
+               (all-remote (nth 0 fetch-res))
+               (all-deleted (nth 1 fetch-res))
+               (fetch-errors (nth 2 fetch-res)))
+          (setq errors (append errors fetch-errors))
+          (setq ops (org-relay-plan-sync
+                     entries all-remote all-deleted ctx pull-kind))
+          (dolist (op ops)
+            (when (org-relay-op-warnings op)
+              (setq warnings (append warnings (org-relay-op-warnings op))))
+            (pcase (org-relay-op-kind op)
+              (:conflict
+               (push op conflicts))
+              (:error
+               (let ((detail (org-relay-op-error op)))
+                 (push (list :scope :item
+                             :message (org-relay--format-integrity-error detail)
+                             :op op
+                             :detail detail)
+                       errors)))))
+          (setq warnings
+                (append warnings
+                        (org-relay--check-import-targets
+                         ops source ctx locator scanned-files)))
+          (if dry-run
+              (setq completed-normally t)
+            (let ((touched-box (list nil))
+                  (export-markers nil))
+              (unwind-protect
+                  (progn
+                    (setq export-markers
+                          (org-relay--anchor-export-markers
+                           ops entry-hits touched-box))
+                    (dolist (op ops)
+                      (when (memq (org-relay-op-kind op)
+                                  '(:update :export :import :remote-deleted))
+                        (setq current-op op)
+                        (condition-case item-err
+                            (let ((res (org-relay--execute-op
+                                        op ctx locator entry-hits
+                                        export-markers touched-box)))
+                              (pcase res
+                                (`(:applied ,done-op)
+                                 (push done-op applied)
+                                 (when-let* ((ws (org-relay-op-warnings done-op)))
+                                   (dolist (w ws)
+                                     (unless (member w warnings)
+                                       (setq warnings
+                                             (append warnings (list w)))))))
+                                (`(:conflict ,conf-op)
+                                 (push conf-op conflicts)
+                                 (when-let* ((ws (org-relay-op-warnings conf-op)))
+                                   (dolist (w ws)
+                                     (unless (member w warnings)
+                                       (setq warnings
+                                             (append warnings (list w)))))))))
+                          (org-relay-item-error
+                           (push (org-relay--error-record :item item-err op)
+                                 errors)))))
+                    (setq current-op nil
+                          completed-normally t))
+                (when (hash-table-p export-markers)
+                  (maphash (lambda (_k m)
+                             (when (markerp m) (set-marker m nil)))
+                           export-markers))
+                (let ((inhibit-quit t))
+                  (setq unsaved-buffers
+                        (org-relay-org--finish-buffers
+                         (car touched-box) pre-existing
+                         org-relay-save-buffers)))))))
+      (org-relay-source-error
+       (push (org-relay--error-record :source err current-op) errors)))
+    (setq applied (nreverse applied)
+          conflicts (nreverse conflicts)
+          errors (nreverse errors))
+    (when (and (not dry-run)
+               completed-normally
+               (null errors)
+               (null conflicts)
+               next-cursor)
+      (org-relay--write-cursor source-name next-cursor))
+    (list :source-name source-name
+          :ops ops
+          :applied applied
+          :conflicts conflicts
+          :errors errors
+          :warnings warnings
+          :unsaved-buffers unsaved-buffers)))
+
+(define-derived-mode org-relay-report-mode special-mode "Org-Relay-Report"
+  "Major mode for viewing `org-relay' sync reports and dry-run previews."
+  (setq-local truncate-lines t))
+
+(defun org-relay--op-label (op)
+  "Return a short human label describing OP."
+  (let* ((entry (org-relay-op-entry op))
+         (ritem (org-relay-op-remote-item op))
+         (litem (org-relay-op-local-item op))
+         (title (or (and entry (org-relay-entry-title entry))
+                    (and ritem (org-relay-item-title ritem))
+                    (and litem (org-relay-item-title litem))
+                    "<untitled>"))
+         (rid (or (and ritem (org-relay-item-remote-id ritem))
+                  (and litem (org-relay-item-remote-id litem))
+                  (when-let* ((e entry)
+                              (parsed (org-relay--parse-ref
+                                       (org-relay-entry-prop e "RELAY_REF"))))
+                    (cdr parsed)))))
+    (if rid
+        (format "%s [%s]" title rid)
+      title)))
+
+(defun org-relay--render-report (reports &optional dry-run display)
+  "Render REPORTS into `org-relay-report-buffer-name' and return the buffer.
+Marks headers as dry-run when DRY-RUN is non-nil and calls
+`display-buffer' when DISPLAY is non-nil."
+  (let ((buf (get-buffer-create org-relay-report-buffer-name)))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (if dry-run
+                    "Org-Relay Dry-Run Preview\n"
+                  "Org-Relay Sync Report\n"))
+        (insert (make-string 40 ?=) "\n\n")
+        (if (null reports)
+            (insert "No sources configured in `org-relay-sources'.\n")
+          (dolist (report reports)
+            (let* ((sname (plist-get report :source-name))
+                   (ops (plist-get report :ops))
+                   (applied (plist-get report :applied))
+                   (conflicts (plist-get report :conflicts))
+                   (errors (plist-get report :errors))
+                   (warnings (plist-get report :warnings))
+                   (unsaved (plist-get report :unsaved-buffers))
+                   (actionable (cl-remove-if
+                                (lambda (op)
+                                  (eq (org-relay-op-kind op) :noop))
+                                ops)))
+              (insert (format "Source: %s%s\n"
+                              sname (if dry-run " (dry-run)" "")))
+              (insert (format "  Planned: %d total (%d actionable), Applied: %d, Conflicts: %d, Errors: %d, Warnings: %d\n"
+                              (length ops) (length actionable) (length applied)
+                              (length conflicts) (length errors) (length warnings)))
+              (when actionable
+                (insert "  Operations:\n")
+                (dolist (op actionable)
+                  (insert (format "    - %-15s %s"
+                                  (org-relay-op-kind op)
+                                  (org-relay--op-label op)))
+                  (when (org-relay-op-push-fields op)
+                    (insert (format " push=%S" (org-relay-op-push-fields op))))
+                  (when (org-relay-op-pull-fields op)
+                    (insert (format " pull=%S" (org-relay-op-pull-fields op))))
+                  (when (org-relay-op-org-patch op)
+                    (insert (format " patch=%S" (org-relay-op-org-patch op))))
+                  (insert "\n")))
+              (when conflicts
+                (insert "  Conflicts:\n")
+                (dolist (cop conflicts)
+                  (insert (format "    - %s: %S\n"
+                                  (org-relay--op-label cop)
+                                  (org-relay-op-conflicts cop)))))
+              (when errors
+                (insert "  Errors:\n")
+                (dolist (err errors)
+                  (insert (format "    - [%s] %s\n"
+                                  (plist-get err :scope)
+                                  (plist-get err :message)))))
+              (when warnings
+                (insert "  Warnings:\n")
+                (dolist (w warnings)
+                  (insert (format "    - %s\n" w))))
+              (when unsaved
+                (insert (format "  Unsaved buffers: %s\n"
+                                (mapconcat #'buffer-name unsaved ", "))))
+              (insert "\n"))))
+        (goto-char (point-min)))
+      (org-relay-report-mode))
+    (when display
+      (display-buffer buf))
+    buf))
+
+;;; Section 6: Public interactive commands
+
+;;;###autoload
+(defun org-relay-sync-all (&optional dry-run full)
+  "Sync every configured source in `org-relay-sources'.
+When DRY-RUN is non-nil, plan without writing.  When FULL (or prefix
+argument) is non-nil, ignore saved cursors for a full resync.  Return
+the list of report plists."
+  (interactive (list nil current-prefix-arg))
+  (let ((reports (mapcar (lambda (src)
+                           (org-relay--run-source src dry-run full))
+                         org-relay-sources)))
+    (when (called-interactively-p 'any)
+      (org-relay--render-report reports dry-run t))
+    reports))
+
+;;;###autoload
+(defun org-relay-sync-source (source-name &optional dry-run full)
+  "Sync the single configured source named SOURCE-NAME.
+When DRY-RUN is non-nil, plan without writing.  When FULL (or prefix
+argument) is non-nil, ignore any saved cursor.  Return a report plist."
+  (interactive
+   (list (org-relay--read-source-name "Sync source: ")
+         nil
+         current-prefix-arg))
+  (let* ((source (org-relay--find-source source-name))
+         (report (org-relay--run-source source dry-run full)))
+    (when (called-interactively-p 'any)
+      (org-relay--render-report (list report) dry-run t))
+    report))
+
+;;;###autoload
+(defun org-relay-dry-run (&optional source-name)
+  "Preview planned sync operations without modifying files or remotes.
+When SOURCE-NAME is non-nil, preview only that source; otherwise
+preview every source in `org-relay-sources'.  Populates the read-only
+`*org-relay-report*' buffer and returns the list of report plists."
+  (interactive
+   (list (when current-prefix-arg
+           (org-relay--read-source-name "Dry-run source: "))))
+  (let* ((sources (if source-name
+                      (list (org-relay--find-source source-name))
+                    org-relay-sources))
+         (reports (mapcar (lambda (src) (org-relay--run-source src t nil))
+                          sources)))
+    (org-relay--render-report reports t (not noninteractive))
+    reports))
+
+;;;###autoload
+(defun org-relay-sync-item-at-point (&optional conflict-policy)
+  "Sync the linked Org heading at point (or agenda `org-hd-marker').
+Passes `:containers nil' in `ctx' to avoid extra round trips.  When
+CONFLICT-POLICY (or interactively with `\\[universal-argument]') is
+provided, overrides the source's `:conflict-policy' for this heading.
+Signals `user-error' if the heading is unlinked.  Return a report plist."
+  (interactive
+   (list (when current-prefix-arg
+           (intern (completing-read
+                    "Conflict policy override: "
+                    '(":prefer-local" ":prefer-remote")
+                    nil t)))))
+  (let ((marker (org-relay-org--resolve-point-marker))
+        (pre-existing (copy-sequence (buffer-list))))
+    (unwind-protect
+        (let* ((buf (marker-buffer marker))
+               (pos (marker-position marker))
+               (entry (with-current-buffer buf
+                        (save-excursion
+                          (org-with-wide-buffer
+                            (goto-char pos)
+                            (org-relay-org--read-entry-at-point)))))
+               (ref-str (org-relay-entry-prop entry "RELAY_REF")))
+          (unless (and (stringp ref-str) (not (string-blank-p ref-str)))
+            (user-error "Heading at point is not linked (`:RELAY_REF:' missing)"))
+          (let ((parsed (org-relay--parse-ref ref-str)))
+            (unless parsed
+              (user-error "Malformed `:RELAY_REF:' on heading: %s" ref-str))
+            (let* ((source-name (car parsed))
+                   (remote-id (cdr parsed))
+                   (base-source (org-relay--find-source source-name))
+                   (source (if conflict-policy
+                               (let ((cp (org-relay-source-copy base-source)))
+                                 (setf (org-relay-source-conflict-policy cp)
+                                       conflict-policy)
+                                 cp)
+                             base-source))
+                   (backend (org-relay-source-backend source))
+                   (ctx (list :source source :containers nil))
+                   (fetched (org-relay-backend-get backend remote-id))
+                   (ops (if (eq fetched :not-found)
+                            (org-relay-plan-sync
+                             (list entry) nil (list remote-id) ctx :full)
+                          (org-relay-plan-sync
+                           (list entry) (list fetched) nil ctx :full)))
+                   (op (car ops))
+                   (applied nil)
+                   (conflicts nil)
+                   (errors nil)
+                   (warnings (copy-sequence (and op (org-relay-op-warnings op))))
+                   (touched-box (list (list buf)))
+                   (unsaved-buffers nil))
+              (unwind-protect
+                  (when op
+                    (pcase (org-relay-op-kind op)
+                      (:conflict
+                       (push op conflicts))
+                      (:error
+                       (let ((detail (org-relay-op-error op)))
+                         (push (list :scope :item
+                                     :message (org-relay--format-integrity-error
+                                               detail)
+                                     :op op
+                                     :detail detail)
+                               errors)))
+                      (:update
+                       (condition-case item-err
+                           (pcase (org-relay--execute-update-at
+                                   op buf pos ctx touched-box 1)
+                             (`(:applied ,done-op)
+                              (push done-op applied))
+                             (`(:conflict ,conf-op)
+                              (push conf-op conflicts)))
+                         (org-relay-item-error
+                          (push (org-relay--error-record :item item-err op)
+                                errors))))
+                      (:remote-deleted
+                       (condition-case item-err
+                           (progn
+                             (org-relay-org--preflight-buffer buf)
+                             (org-relay--apply-remote-delete-tracking
+                              buf pos entry source ctx touched-box)
+                             (push op applied))
+                         (org-relay-item-error
+                          (push (org-relay--error-record :item item-err op)
+                                errors))))
+                      (_ nil)))
+                (let ((inhibit-quit t))
+                  (setq unsaved-buffers
+                        (org-relay-org--finish-buffers
+                         (car touched-box) pre-existing
+                         org-relay-save-buffers))))
+              (list :source-name source-name
+                    :ops ops
+                    :applied (nreverse applied)
+                    :conflicts (nreverse conflicts)
+                    :errors (nreverse errors)
+                    :warnings warnings
+                    :unsaved-buffers unsaved-buffers))))
+      (set-marker marker nil))))
+
+(defun org-relay--in-auto-repeat-p ()
+  "Return non-nil when `org-auto-repeat-maybe' is active on the call stack."
+  (let ((found nil))
+    (mapbacktrace
+     (lambda (_evald func _args _flags)
+       (when (eq func 'org-auto-repeat-maybe)
+         (setq found t))))
+    found))
+
+;;;###autoload
+(defun org-relay-sync-item-at-point-maybe (&optional change-plist)
+  "Hook-safe single-item sync wrapper for `org-trigger-hook'.
+CHANGE-PLIST is the plist passed by `org-trigger-hook'.  Returns nil
+immediately when `org-relay--in-sync' is non-nil, not in `org-mode',
+before the first heading, `:type' is not `todo-state-change', the
+heading lacks `:RELAY_REF:', or `org-auto-repeat-maybe' is active on
+the call stack.  Catches errors and emits a warning without aborting
+`org-todo'."
+  (unless (or org-relay--in-sync
+              (and change-plist
+                   (not (eq (plist-get change-plist :type) 'todo-state-change)))
+              (org-relay--in-auto-repeat-p))
+    (let* ((pos (plist-get change-plist :position))
+           (target-buf (if (and (markerp pos) (marker-buffer pos))
+                           (marker-buffer pos)
+                         (current-buffer))))
+      (when (buffer-live-p target-buf)
+        (with-current-buffer target-buf
+          (when (derived-mode-p 'org-mode)
+            (save-excursion
+              (when (or (integerp pos) (markerp pos))
+                (goto-char pos))
+              (unless (org-before-first-heading-p)
+                (org-back-to-heading t)
+                (when-let* ((ref (org-entry-get (point) "RELAY_REF" nil)))
+                  (unless (string-blank-p ref)
+                    (condition-case err
+                        (org-relay-sync-item-at-point)
+                      (error
+                       (display-warning
+                        'org-relay
+                        (format "Single-item sync failed: %s"
+                                (error-message-string err))
+                        :warning)
+                       nil))))))))))))
+
+;;;###autoload
+(defun org-relay-push-new-at-point (&optional source-name container-id)
+  "Enroll the unlinked Org heading at point into SOURCE-NAME.
+Optional CONTAINER-ID selects the remote container explicitly; with
+prefix argument `\\[universal-argument]', forces a container prompt
+when the backend lists containers.  Signals `user-error' if the
+heading is already linked, and fails fast with
+`org-relay-source-error' (`:reason :unsupported') on read-only
+backends before modifying Org.  Return a report plist."
+  (interactive
+   (list (when (> (length org-relay-sources) 1)
+           (org-relay--read-source-name "Push new item to source: "))
+         nil))
+  (let ((marker (org-relay-org--resolve-point-marker))
+        (pre-existing (copy-sequence (buffer-list)))
+        (force-prompt (and current-prefix-arg (null container-id))))
+    (unwind-protect
+        (let* ((buf (marker-buffer marker))
+               (pos (marker-position marker))
+               (existing-ref
+                (with-current-buffer buf
+                  (save-excursion
+                    (org-with-wide-buffer
+                      (goto-char pos)
+                      (org-entry-get (point) "RELAY_REF" nil))))))
+          (when (and (stringp existing-ref) (not (string-blank-p existing-ref)))
+            (user-error "Heading at point is already linked (`:RELAY_REF:' %s)"
+                        existing-ref))
+          (let* ((source
+                  (if source-name
+                      (org-relay--find-source source-name)
+                    (org-relay--find-source
+                     (org-relay--read-source-name "Push new item to source: "))))
+                 (source-name (org-relay-source-name source))
+                 (backend (org-relay-source-backend source)))
+            (when (org-relay-backend-read-only-p backend)
+              (signal 'org-relay-source-error
+                      (list (format "Source `%s' backend is read-only"
+                                    source-name)
+                            :reason :unsupported
+                            :source source-name)))
+            (org-relay-org--preflight-buffer buf)
+            (let* ((containers (org-relay-backend-list-containers backend))
+                   (ctx (list :source source :containers containers))
+                   (entry (with-current-buffer buf
+                            (save-excursion
+                              (org-with-wide-buffer
+                                (goto-char pos)
+                                (org-relay-org--read-entry-at-point)))))
+                   (entry->item (or (org-relay-source-entry->item source)
+                                    #'org-relay-default-entry->item))
+                   (local-item (funcall entry->item entry ctx))
+                   (touched-buffers (list buf))
+                   (unsaved-buffers nil)
+                   (saved-item nil)
+                   (op nil))
+              (unwind-protect
+                  (progn
+                    (setq saved-item
+                          (org-relay--execute-export-at
+                           entry local-item buf pos ctx
+                           container-id t force-prompt))
+                    (setq op (org-relay-op-create
+                              :kind :export
+                              :entry entry
+                              :local-item local-item
+                              :remote-item saved-item)))
+                (let ((inhibit-quit t))
+                  (setq unsaved-buffers
+                        (org-relay-org--finish-buffers
+                         touched-buffers pre-existing
+                         org-relay-save-buffers))))
+              (list :source-name source-name
+                    :ops (list op)
+                    :applied (list op)
+                    :conflicts nil
+                    :errors nil
+                    :warnings nil
+                    :unsaved-buffers unsaved-buffers))))
+      (set-marker marker nil))))
+
+;;;###autoload
+(defun org-relay-delete-at-point ()
+  "Delete the remote record linked to the heading at point and unlink it.
+Fails fast with `org-relay-source-error' (`:reason :unsupported') on
+read-only backends, confirms interactively via `y-or-n-p', preflights
+the buffer, calls `org-relay-backend-delete', and strips `:RELAY_REF:'
+and `:RELAY_BASE:' only after `:ok'.  Return `:ok', or nil if canceled."
+  (interactive)
+  (let ((marker (org-relay-org--resolve-point-marker))
+        (pre-existing (copy-sequence (buffer-list))))
+    (unwind-protect
+        (let* ((buf (marker-buffer marker))
+               (pos (marker-position marker))
+               (ref-str
+                (with-current-buffer buf
+                  (save-excursion
+                    (org-with-wide-buffer
+                      (goto-char pos)
+                      (org-entry-get (point) "RELAY_REF" nil))))))
+          (unless (and (stringp ref-str) (not (string-blank-p ref-str)))
+            (user-error "Heading at point is not linked (`:RELAY_REF:' missing)"))
+          (let ((parsed (org-relay--parse-ref ref-str)))
+            (unless parsed
+              (user-error "Malformed `:RELAY_REF:' on heading: %s" ref-str))
+            (let* ((source-name (car parsed))
+                   (remote-id (cdr parsed))
+                   (source (org-relay--find-source source-name))
+                   (backend (org-relay-source-backend source)))
+              (when (org-relay-backend-read-only-p backend)
+                (signal 'org-relay-source-error
+                        (list (format "Source `%s' backend is read-only"
+                                      source-name)
+                              :reason :unsupported
+                              :source source-name)))
+              (when (y-or-n-p
+                     (format "Delete remote item `%s' from `%s'? "
+                             remote-id source-name))
+                (org-relay-org--preflight-buffer buf)
+                (let ((res (org-relay-backend-delete backend remote-id)))
+                  (when (eq res :ok)
+                    (with-current-buffer buf
+                      (save-excursion
+                        (org-with-wide-buffer
+                          (goto-char pos)
+                          (org-relay-org--strip-sync-props))))
+                    (org-relay-org--finish-buffers
+                     (list buf) pre-existing org-relay-save-buffers)
+                    :ok))))))
+      (set-marker marker nil))))
+
+;;;###autoload
+(defun org-relay-unlink-at-point ()
+  "Strip `:RELAY_REF:' and `:RELAY_BASE:' from the heading at point locally.
+Makes zero remote calls and returns nil."
+  (interactive)
+  (let ((marker (org-relay-org--resolve-point-marker)))
+    (unwind-protect
+        (let ((buf (marker-buffer marker))
+              (pos (marker-position marker)))
+          (org-relay-org--preflight-buffer buf)
+          (with-current-buffer buf
+            (save-excursion
+              (org-with-wide-buffer
+                (goto-char pos)
+                (org-relay-org--strip-sync-props)))))
+      (set-marker marker nil)))
+  nil)
+
+(provide 'org-relay)
+
+;;; org-relay.el ends here

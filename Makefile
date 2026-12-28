@@ -2,12 +2,13 @@ EMACS ?= emacs
 PACKAGE_LINT_DIR ?=
 SELECTOR ?= t
 
-CORE_SRC = org-relay-backend.el org-relay-model.el org-relay-org.el
+CORE_SRC = org-relay-backend.el org-relay-model.el org-relay-org.el org-relay.el
 OPT_SRC  = org-relay-org-mem.el
 ALL_SRC  = $(CORE_SRC) $(OPT_SRC)
 TEST_SRC = test/org-relay-test-helpers.el \
            test/org-relay-model-test.el \
-           test/org-relay-org-test.el
+           test/org-relay-org-test.el \
+           test/org-relay-test.el
 
 .PHONY: test lint check clean
 
@@ -40,13 +41,13 @@ lint: clean
 	                  (when (> (buffer-size) 0) \
 	                    (princ (buffer-string)) \
 	                    (kill-emacs 1))))))'
-	@if [ -n "$(PACKAGE_LINT_DIR)" ] && [ -f org-relay.el ]; then \
+	@if [ -n "$(PACKAGE_LINT_DIR)" ]; then \
 	  $(EMACS) --batch -Q -L "$(PACKAGE_LINT_DIR)" -l package-lint \
 	    --eval '(setq package-lint-main-file "org-relay.el" \
 	                  package-lint-batch-fail-on-warnings t)' \
 	    -f package-lint-batch-and-exit $(ALL_SRC); \
 	else \
-	  echo "Skipping package-lint (requires org-relay.el and PACKAGE_LINT_DIR)."; \
+	  echo "Skipping package-lint (set PACKAGE_LINT_DIR=/path/to/package-lint to run)."; \
 	fi
 
 check: lint test
