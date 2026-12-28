@@ -855,6 +855,33 @@ Installs a tripwire on broken `org-mem-file-by-id'."
                           mem-file))
            (should (null (funcall (plist-get locator :by-id) "id-missing")))))))))
 
+(ert-deftest org-relay-org-insert-heading-planning-above-sibling-heading ()
+  "Inserting a deadlined heading directly above another heading keeps planning local."
+  (org-relay-test-with-vault vault
+      '(("nested.org"
+         "* Parent\n** Sub\n** TODO Sibling Below\n:PROPERTIES:\n:ID: sib-1\n:END:\n"))
+    (let* ((file (org-relay-test-vault-file vault "nested.org"))
+           (marker (org-relay-org--insert-heading
+                    (list :file file :outline-path '("Parent" "Sub") :create-missing nil)
+                    '(:todo "TODO" :title "Inserted Child"
+                      :deadline "<2027-01-02 Sat 20:00>"
+                      :scheduled "<2027-01-01 Fri>"))))
+      (unwind-protect
+          (with-current-buffer (marker-buffer marker)
+            (goto-char marker)
+            (let ((inserted (org-relay-org--read-entry-at-point)))
+              (should (equal (org-relay-entry-title inserted) "Inserted Child"))
+              (should (equal (org-relay-entry-deadline inserted)
+                             "<2027-01-02 Sat 20:00>"))
+              (should (equal (org-relay-entry-scheduled inserted)
+                             "<2027-01-01 Fri>")))
+            (should (org-relay-org--goto-id-in-buffer "sib-1"))
+            (let ((sibling (org-relay-org--read-entry-at-point)))
+              (should (equal (org-relay-entry-title sibling) "Sibling Below"))
+              (should (null (org-relay-entry-deadline sibling)))
+              (should (null (org-relay-entry-scheduled sibling)))))
+        (set-marker marker nil)))))
+
 (ert-deftest org-relay-org-insert-heading-preflights-and-cleans-up-unopened ()
   "Failed insert preflights read-only files and closes unopened target buffers."
   (org-relay-test-with-vault vault

@@ -215,7 +215,8 @@ Preserves repeaters, warnings, ranges, and sibling planning tokens.
 Assumes point is at the beginning of a heading."
   (save-excursion
     (org-back-to-heading t)
-    (let ((clean-val (string-trim (replace-regexp-in-string "[\r\n]+" " " val)))
+    (let ((heading-pos (point))
+          (clean-val (string-trim (replace-regexp-in-string "[\r\n]+" " " val)))
           (case-fold-search nil)
           (token-re (concat "\\(?:^\\|[ \t]\\)\\("
                             (regexp-quote keyword)
@@ -231,7 +232,7 @@ Assumes point is at the beginning of a heading."
               (goto-char eol)
               (delete-horizontal-space t)
               (insert " " keyword " " clean-val)))
-        (org-back-to-heading t)
+        (goto-char heading-pos)
         (end-of-line)
         (let ((indent (if (eq org-adapt-indentation t)
                           (make-string (1+ (org-current-level)) ?\s)
