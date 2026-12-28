@@ -118,9 +118,7 @@ Installs a tripwire on broken `org-mem-file-by-id'."
                :props '(("ID" . "id-plain") ("CATEGORY" . "ExplicitCat")))
               (org-relay-test-org-heading
                :level 1 :todo "TODO" :priority ?B :title "Letter priority"))))
-    (org-relay-test-with-org-buffer
-        (list :content doc :priority-highest 0 :priority-lowest 4
-              :priority-default 2)
+    (org-relay-test-with-org-buffer doc
       ;; 1. Level-1 numeric priority 0 heading (must not default or inherit).
       (goto-char (point-min))
       (re-search-forward "^\\* TODO \\[#0\\]")

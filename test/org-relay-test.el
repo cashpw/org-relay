@@ -58,6 +58,14 @@
 (cl-defmethod org-relay-backend-read-only-p ((_backend org-relay-test-ro-backend))
   t)
 
+(defun org-relay-test--cursor (&optional source-name)
+  "Read the saved cursor for SOURCE-NAME (default `vikunja')."
+  (alist-get (or source-name 'vikunja) (org-relay--read-cursors)))
+
+(defun org-relay-test--remote (backend remote-id)
+  "Fetch stored `org-relay-item' REMOTE-ID directly from fake BACKEND."
+  (gethash remote-id (org-relay-test-fake-backend-items backend)))
+
 ;;; Section 2: Full pipeline, dual-hash loop prevention, and target warnings
 
 (ert-deftest org-relay-sync-imports-nested-item-with-dual-hash-no-loop ()
@@ -207,10 +215,9 @@
         (should (org-relay-test-calls-p backend
                   :has '(:method update :remote-id "42"
                          :changed-fields (priority))))
-        (should (org-relay-test-item-p
-                 (gethash "42" (org-relay-test-fake-backend-items backend))
-                 :priority 4
-                 :due (org-relay-test-date "2026-12-30")))
+        (should (org-relay-test-item-p (org-relay-test--remote backend "42")
+                  :priority 4
+                  :due (org-relay-test-date "2026-12-30")))
         (should (org-relay-test-heading-p (list inbox :id "id-42")
                   :priority 1
                   :deadline "<2026-12-30 Wed>"))
@@ -333,9 +340,8 @@
         ;; 20 returned :not-found -> unlinked; 50 pushed title edit.
         (should (org-relay-test-heading-p (list inbox :id "id-20")
                   :relay-ref nil :relay-base nil))
-        (should (org-relay-test-item-p
-                 (gethash "50" (org-relay-test-fake-backend-items backend))
-                 :title "Done edited locally"))))))
+        (should (org-relay-test-item-p (org-relay-test--remote backend "50")
+                  :title "Done edited locally"))))))
 
 (ert-deftest org-relay-sync-delta-pull-fetches-only-dirty-and-skips-read-only ()
   "Under `:delta', `get' runs only for dirty non-frozen entries, skipped when RO."
@@ -416,20 +422,20 @@
          :next-cursor "cur-2")
       ;; dry-run keeps cur-1.
       (org-relay-dry-run 'vikunja)
-      (should (equal (alist-get 'vikunja (org-relay--read-cursors)) "cur-1"))
+      (should (equal (org-relay-test--cursor) "cur-1"))
       ;; clean run advances cur-1 -> cur-2.
       (let ((r (org-relay-sync-source 'vikunja)))
         (should (org-relay-test-report-p r :clean t))
         (should (org-relay-test-calls-p backend
                   :has '(:method pull :cursor "cur-1")))
-        (should (equal (alist-get 'vikunja (org-relay--read-cursors)) "cur-2")))
+        (should (equal (org-relay-test--cursor) "cur-2")))
       ;; full=t bypasses cur-2 (sends nil) and writes cur-full.
       (setf (org-relay-test-fake-backend-next-cursor backend) "cur-full")
       (let ((r-full (org-relay-sync-source 'vikunja nil t)))
         (should (org-relay-test-report-p r-full :clean t))
         (should (org-relay-test-calls-p backend
                   :has '(:method pull :cursor nil)))
-        (should (equal (alist-get 'vikunja (org-relay--read-cursors)) "cur-full")))
+        (should (equal (org-relay-test--cursor) "cur-full")))
       ;; source-error preserves cur-full.
       (setf (org-relay-test-fake-backend-next-cursor backend) "cur-bad"
             (org-relay-test-fake-backend-on-pull backend)
@@ -437,8 +443,7 @@
               (signal 'org-relay-source-error '("401 unauthorized" :status 401))))
       (let ((r-err (org-relay-sync-source 'vikunja)))
         (should (org-relay-test-report-p r-err :error-scopes '(:source)))
-        (should (equal (alist-get 'vikunja (org-relay--read-cursors))
-                       "cur-full")))))
+        (should (equal (org-relay-test--cursor) "cur-full")))))
   ;; 3. Conflict and per-item error both block cursor commit.
   (let* ((base (org-relay-item-create :remote-id "9" :title "Base" :status :open))
          (remote-conf (org-relay-item-create :remote-id "9" :title "Remote" :status :open)))
@@ -455,8 +460,7 @@
                   :clean nil
                   :op-counts '(:conflict 1)
                   :applied-count 0))
-        (should (equal (alist-get 'vikunja (org-relay--read-cursors))
-                       "cur-safe"))))
+        (should (equal (org-relay-test--cursor) "cur-safe"))))
     (org-relay-test-with-scenario
         (:files `(("inbox.org"
                    ,(org-relay-test-org-heading
@@ -471,8 +475,7 @@
                  (signal 'org-relay-item-error '("422 invalid" :status 422)))))
       (let ((r-item (org-relay-sync-source 'vikunja)))
         (should (org-relay-test-report-p r-item :error-scopes '(:item)))
-        (should (equal (alist-get 'vikunja (org-relay--read-cursors))
-                       "cur-safe"))))))
+        (should (equal (org-relay-test--cursor) "cur-safe"))))))
 
 (ert-deftest org-relay-sync-cursor-expired-retries-once-then-errors ()
   "Retry `:cursor-expired' once with nil; second expiry records source error."
@@ -495,8 +498,7 @@
                   :sequence '(list-containers pull pull)
                   :nth '(1 :method pull :cursor "cur-old")
                   :nth '(2 :method pull :cursor nil)))
-        (should (equal (alist-get 'vikunja (org-relay--read-cursors))
-                       "cur-fresh")))))
+        (should (equal (org-relay-test--cursor) "cur-fresh")))))
   ;; Second :cursor-expired fails source and preserves prior cursor.
   (org-relay-test-with-scenario
       (:files '(("inbox.org" ""))
@@ -508,8 +510,7 @@
                 :error-scopes '(:source)))
       (should (org-relay-test-calls-p backend
                 :sequence '(list-containers pull pull)))
-      (should (equal (alist-get 'vikunja (org-relay--read-cursors))
-                     "cur-keep")))))
+      (should (equal (org-relay-test--cursor) "cur-keep")))))
 
 ;;; Section 6: Bounded 412 retry and mid-flight 404
 
@@ -565,7 +566,7 @@
                   :deadline "<2026-12-28 Mon>"
                   :closed nil
                   :relay-ref "vikunja/42"))
-        (should (equal (alist-get 'vikunja (org-relay--read-cursors)) "cur-2"))
+        (should (equal (org-relay-test--cursor) "cur-2"))
         (should (org-relay-test-report-p (org-relay-sync-source 'vikunja)
                   :clean t
                   :op-counts '(:noop 1)
@@ -599,7 +600,7 @@
         (should (= (length (plist-get r :conflicts)) 1))
         (should (org-relay-test-calls-p backend
                   :sequence '(list-containers pull update get)))
-        (should (equal (alist-get 'vikunja (org-relay--read-cursors)) "cur-1"))))
+        (should (equal (org-relay-test--cursor) "cur-1"))))
     ;; (b) Persistent 412 -> stops after 1 retry (2 updates total).
     (org-relay-test-with-scenario
         (:files `(("inbox.org"
@@ -615,7 +616,7 @@
         (should (= (length (plist-get r :conflicts)) 1))
         (should (org-relay-test-calls-p backend
                   :sequence '(list-containers pull update get update)))
-        (should (equal (alist-get 'vikunja (org-relay--read-cursors)) "cur-1"))))))
+        (should (equal (org-relay-test--cursor) "cur-1"))))))
 
 (ert-deftest org-relay-sync-mid-flight-404-conflict-and-clean-delete ()
   "Mid-flight 404 preserves local push edits as conflict, unlinks when clean."
@@ -639,7 +640,7 @@
         (should (org-relay-test-heading-p (list inbox :id "id-42")
                   :title "Edited locally"
                   :relay-ref "vikunja/42"))
-        (should (equal (alist-get 'vikunja (org-relay--read-cursors)) "cur-1"))))
+        (should (equal (org-relay-test--cursor) "cur-1"))))
     ;; (b) 412 retry get -> :not-found when local heading is clean -> :unlink.
     (org-relay-test-with-scenario
         (:files `(("inbox.org"
@@ -775,113 +776,87 @@
   (let* ((base1 (org-relay-item-create :remote-id "1" :title "One" :status :open))
          (base2 (org-relay-item-create :remote-id "2" :title "Two" :status :open))
          (mk-files
-          (lambda ()
+          (lambda (&optional open-first)
             `(("file1.org"
-               ,(org-relay-test-org-heading
-                 :id "id-1" :todo "TODO" :title "One edited"
-                 :base-item base1 :source-name 'vikunja))
+               ,@(when open-first '(:open t))
+               :content ,(org-relay-test-org-heading
+                          :id "id-1" :todo "TODO" :title "One edited"
+                          :base-item base1 :source-name 'vikunja))
               ("file2.org"
                ,(org-relay-test-org-heading
                  :id "id-2" :todo "TODO" :title "Two edited"
-                 :base-item base2 :source-name 'vikunja))))))
+                 :base-item base2 :source-name 'vikunja)))))
+         (mk-on-update
+          (lambda (norm-title err-sym err-data)
+            (let ((calls 0))
+              (lambda (be item remote _fields)
+                (cl-incf calls)
+                (if (= calls 1)
+                    (let ((saved (org-relay-item-copy item)))
+                      (setf (org-relay-item-remote-id saved)
+                            (org-relay-item-remote-id remote)
+                            (org-relay-item-title saved) norm-title)
+                      (org-relay-test-fake-put be saved)
+                      saved)
+                  (signal err-sym err-data)))))))
     ;; (a) Mid-batch org-relay-source-error on item 2 saves item 1 under :opened-only.
-    (let ((calls 0))
-      (org-relay-test-with-scenario
-          (:files (funcall mk-files)
-           :remote-items (list base1 base2)
-           :initial-cursor "cur-prev"
-           :next-cursor "cur-next"
-           :save-buffers :opened-only
-           :backend-opts
-           (list :on-update
-                 (lambda (be item remote _fields)
-                   (cl-incf calls)
-                   (if (= calls 1)
-                       (let ((saved (org-relay-item-copy item)))
-                         (setf (org-relay-item-remote-id saved)
-                               (org-relay-item-remote-id remote)
-                               (org-relay-item-title saved) "One server-norm")
-                         (org-relay-test-fake-put be saved)
-                         saved)
-                     (signal 'org-relay-source-error '("429 rate limit" :status 429))))))
-        (let* ((f1 (org-relay-test-vault-file vault "file1.org"))
-               (r (org-relay-sync-source 'vikunja)))
-          (should (org-relay-test-report-p r
-                    :clean nil
-                    :applied-count 1
-                    :error-scopes '(:source)))
-          (should-not (find-buffer-visiting f1))
-          (should (org-relay-test-heading-p (list f1 :id "id-1")
-                    :title "One server-norm"))
-          (should (equal (alist-get 'vikunja (org-relay--read-cursors))
-                         "cur-prev")))))
+    (org-relay-test-with-scenario
+        (:files (funcall mk-files)
+         :remote-items (list base1 base2)
+         :initial-cursor "cur-prev"
+         :next-cursor "cur-next"
+         :save-buffers :opened-only
+         :backend-opts
+         (list :on-update (funcall mk-on-update "One server-norm"
+                                   'org-relay-source-error
+                                   '("429 rate limit" :status 429))))
+      (let* ((f1 (org-relay-test-vault-file vault "file1.org"))
+             (r (org-relay-sync-source 'vikunja)))
+        (should (org-relay-test-report-p r
+                  :clean nil
+                  :applied-count 1
+                  :error-scopes '(:source)))
+        (should-not (find-buffer-visiting f1))
+        (should (org-relay-test-heading-p (list f1 :id "id-1")
+                  :title "One server-norm"))
+        (should (equal (org-relay-test--cursor) "cur-prev"))))
     ;; (b) Simulated C-g (quit) on item 2 still saves item 1 and keeps prior cursor.
-    (let ((calls 0))
-      (org-relay-test-with-scenario
-          (:files (funcall mk-files)
-           :remote-items (list base1 base2)
-           :initial-cursor "cur-prev"
-           :next-cursor "cur-next"
-           :save-buffers :opened-only
-           :backend-opts
-           (list :on-update
-                 (lambda (be item remote _fields)
-                   (cl-incf calls)
-                   (if (= calls 1)
-                       (let ((saved (org-relay-item-copy item)))
-                         (setf (org-relay-item-remote-id saved)
-                               (org-relay-item-remote-id remote)
-                               (org-relay-item-title saved) "One saved before quit")
-                         (org-relay-test-fake-put be saved)
-                         saved)
-                     (signal 'quit nil)))))
-        (let ((f1 (org-relay-test-vault-file vault "file1.org"))
-              (quitted nil))
-          (condition-case nil
-              (org-relay-sync-source 'vikunja)
-            (quit (setq quitted t)))
-          (should quitted)
-          (should-not (find-buffer-visiting f1))
-          (should (org-relay-test-heading-p (list f1 :id "id-1")
-                    :title "One saved before quit"))
-          (should (equal (alist-get 'vikunja (org-relay--read-cursors))
-                         "cur-prev")))))
+    (org-relay-test-with-scenario
+        (:files (funcall mk-files)
+         :remote-items (list base1 base2)
+         :initial-cursor "cur-prev"
+         :next-cursor "cur-next"
+         :save-buffers :opened-only
+         :backend-opts
+         (list :on-update (funcall mk-on-update "One saved before quit"
+                                   'quit nil)))
+      (let ((f1 (org-relay-test-vault-file vault "file1.org"))
+            (quitted nil))
+        (condition-case nil
+            (org-relay-sync-source 'vikunja)
+          (quit (setq quitted t)))
+        (should quitted)
+        (should-not (find-buffer-visiting f1))
+        (should (org-relay-test-heading-p (list f1 :id "id-1")
+                  :title "One saved before quit"))
+        (should (equal (org-relay-test--cursor) "cur-prev"))))
     ;; (c) Under :all, quit also saves pre-existing modified buffer.
-    (let ((calls 0))
-      (org-relay-test-with-scenario
-          (:files `(("file1.org"
-                     :content ,(org-relay-test-org-heading
-                                :id "id-1" :todo "TODO" :title "One edited"
-                                :base-item base1 :source-name 'vikunja)
-                     :open t)
-                    ("file2.org"
-                     ,(org-relay-test-org-heading
-                       :id "id-2" :todo "TODO" :title "Two edited"
-                       :base-item base2 :source-name 'vikunja)))
-           :remote-items (list base1 base2)
-           :save-buffers :all
-           :backend-opts
-           (list :on-update
-                 (lambda (be item remote _fields)
-                   (cl-incf calls)
-                   (if (= calls 1)
-                       (let ((saved (org-relay-item-copy item)))
-                         (setf (org-relay-item-remote-id saved)
-                               (org-relay-item-remote-id remote)
-                               (org-relay-item-title saved) "Saved under :all")
-                         (org-relay-test-fake-put be saved)
-                         saved)
-                     (signal 'quit nil)))))
-        (let* ((f1 (org-relay-test-vault-file vault "file1.org"))
-               (buf1 (find-buffer-visiting f1))
-               (quitted nil))
-          (condition-case nil
-              (org-relay-sync-source 'vikunja)
-            (quit (setq quitted t)))
-          (should quitted)
-          (should-not (buffer-modified-p buf1))
-          (should (org-relay-test-heading-p (list f1 :id "id-1")
-                    :title "Saved under :all")))))))
+    (org-relay-test-with-scenario
+        (:files (funcall mk-files t)
+         :remote-items (list base1 base2)
+         :save-buffers :all
+         :backend-opts
+         (list :on-update (funcall mk-on-update "Saved under :all" 'quit nil)))
+      (let* ((f1 (org-relay-test-vault-file vault "file1.org"))
+             (buf1 (find-buffer-visiting f1))
+             (quitted nil))
+        (condition-case nil
+            (org-relay-sync-source 'vikunja)
+          (quit (setq quitted t)))
+        (should quitted)
+        (should-not (buffer-modified-p buf1))
+        (should (org-relay-test-heading-p (list f1 :id "id-1")
+                  :title "Saved under :all"))))))
 
 (ert-deftest org-relay-sync-unlinked-export-markers-survive-prior-insertions ()
   "Unlinked `:export' `:pos' hits stay anchored as markers across edits."
@@ -919,89 +894,58 @@
 
 (ert-deftest org-relay-sync-remote-delete-policies ()
   "Verify `:unlink', `:archive', already-archived, `:delete', patch, and nil fn."
-  (let* ((base (org-relay-item-create :remote-id "42" :title "Gone" :status :open)))
+  (let* ((base (org-relay-item-create :remote-id "42" :title "Gone" :status :open))
+         (run-case
+          (lambda (policy heading-extra check-fn)
+            (org-relay-test-with-scenario
+                (:files `(("inbox.org"
+                           ,(apply #'org-relay-test-org-heading
+                                   :id "id-42" :todo "TODO" :title "Gone"
+                                   :base-item base :source-name 'vikunja
+                                   heading-extra)))
+                 :remote-delete-policy policy)
+              (let ((inbox (org-relay-test-vault-file vault "inbox.org"))
+                    (arch (org-relay-test-vault-file vault "inbox.org_archive"))
+                    (report (org-relay-sync-source 'vikunja)))
+                (should (org-relay-test-report-p report
+                          :clean t :op-counts '(:remote-deleted 1)
+                          :applied-count 1 :unsaved-buffers nil))
+                (funcall check-fn inbox arch))))))
     ;; :unlink
-    (org-relay-test-with-scenario
-        (:files `(("inbox.org"
-                   ,(org-relay-test-org-heading
-                     :id "id-42" :todo "TODO" :title "Gone"
-                     :base-item base :source-name 'vikunja)))
-         :remote-delete-policy :unlink)
-      (let ((inbox (org-relay-test-vault-file vault "inbox.org")))
-        (should (org-relay-test-report-p (org-relay-sync-source 'vikunja)
-                  :clean t :op-counts '(:remote-deleted 1) :applied-count 1))
-        (should (org-relay-test-heading-p (list inbox :id "id-42")
-                  :exists t :title "Gone" :relay-ref nil :relay-base nil))))
+    (funcall run-case :unlink nil
+             (lambda (inbox _arch)
+               (should (org-relay-test-heading-p (list inbox :id "id-42")
+                         :exists t :title "Gone" :relay-ref nil :relay-base nil))))
     ;; :archive moves to sibling archive file and saves+kills sync-opened archive.
-    (org-relay-test-with-scenario
-        (:files `(("inbox.org"
-                   ,(org-relay-test-org-heading
-                     :id "id-42" :todo "TODO" :title "Gone"
-                     :base-item base :source-name 'vikunja)))
-         :remote-delete-policy :archive)
-      (let ((inbox (org-relay-test-vault-file vault "inbox.org"))
-            (arch (org-relay-test-vault-file vault "inbox.org_archive")))
-        (should (org-relay-test-report-p (org-relay-sync-source 'vikunja)
-                  :clean t :op-counts '(:remote-deleted 1) :applied-count 1
-                  :unsaved-buffers nil))
-        (should (org-relay-test-heading-p (list inbox :id "id-42") :exists nil))
-        (should-not (find-buffer-visiting arch))
-        (should (org-relay-test-heading-p (list arch :id "id-42")
-                  :exists t :title "Gone" :relay-ref nil :relay-base nil))))
+    (funcall run-case :archive nil
+             (lambda (inbox arch)
+               (should (org-relay-test-heading-p (list inbox :id "id-42") :exists nil))
+               (should-not (find-buffer-visiting arch))
+               (should (org-relay-test-heading-p (list arch :id "id-42")
+                         :exists t :title "Gone" :relay-ref nil :relay-base nil))))
     ;; :archive degrades to :unlink if already archived (non-frozen open status).
-    (org-relay-test-with-scenario
-        (:files `(("inbox.org"
-                   ,(org-relay-test-org-heading
-                     :id "id-42" :todo "TODO" :title "Gone"
-                     :tags '("ARCHIVE")
-                     :base-item base :source-name 'vikunja)))
-         :remote-delete-policy :archive)
-      (let ((inbox (org-relay-test-vault-file vault "inbox.org"))
-            (arch (org-relay-test-vault-file vault "inbox.org_archive")))
-        (should (org-relay-test-report-p (org-relay-sync-source 'vikunja)
-                  :clean t :op-counts '(:remote-deleted 1) :applied-count 1))
-        (should (org-relay-test-heading-p (list inbox :id "id-42")
-                  :exists t :relay-ref nil :relay-base nil))
-        (should-not (file-exists-p arch))))
+    (funcall run-case :archive '(:tags ("ARCHIVE"))
+             (lambda (inbox arch)
+               (should (org-relay-test-heading-p (list inbox :id "id-42")
+                         :exists t :relay-ref nil :relay-base nil))
+               (should-not (file-exists-p arch))))
     ;; :delete removes subtree.
-    (org-relay-test-with-scenario
-        (:files `(("inbox.org"
-                   ,(org-relay-test-org-heading
-                     :id "id-42" :todo "TODO" :title "Gone"
-                     :subheadings '("** Child")
-                     :base-item base :source-name 'vikunja)))
-         :remote-delete-policy :delete)
-      (let ((inbox (org-relay-test-vault-file vault "inbox.org")))
-        (should (org-relay-test-report-p (org-relay-sync-source 'vikunja)
-                  :clean t :op-counts '(:remote-deleted 1) :applied-count 1))
-        (should (org-relay-test-heading-p (list inbox :id "id-42") :exists nil))))
+    (funcall run-case :delete '(:subheadings ("** Child"))
+             (lambda (inbox _arch)
+               (should (org-relay-test-heading-p (list inbox :id "id-42") :exists nil))))
     ;; Custom fn returning org-patch strips refs then applies patch.
-    (org-relay-test-with-scenario
-        (:files `(("inbox.org"
-                   ,(org-relay-test-org-heading
-                     :id "id-42" :todo "TODO" :title "Gone"
-                     :base-item base :source-name 'vikunja)))
-         :remote-delete-policy
-         (lambda (_entry _ctx)
-           '(:todo "CANCELLED" :tags ("orphaned"))))
-      (let ((inbox (org-relay-test-vault-file vault "inbox.org")))
-        (should (org-relay-test-report-p (org-relay-sync-source 'vikunja)
-                  :clean t :op-counts '(:remote-deleted 1) :applied-count 1))
-        (should (org-relay-test-heading-p (list inbox :id "id-42")
-                  :todo "CANCELLED" :tags '("orphaned")
-                  :relay-ref nil :relay-base nil))))
+    (funcall run-case
+             (lambda (_entry _ctx) '(:todo "CANCELLED" :tags ("orphaned")))
+             nil
+             (lambda (inbox _arch)
+               (should (org-relay-test-heading-p (list inbox :id "id-42")
+                         :todo "CANCELLED" :tags '("orphaned")
+                         :relay-ref nil :relay-base nil))))
     ;; Custom fn returning nil acts as :unlink.
-    (org-relay-test-with-scenario
-        (:files `(("inbox.org"
-                   ,(org-relay-test-org-heading
-                     :id "id-42" :todo "TODO" :title "Gone"
-                     :base-item base :source-name 'vikunja)))
-         :remote-delete-policy (lambda (_entry _ctx) nil))
-      (let ((inbox (org-relay-test-vault-file vault "inbox.org")))
-        (should (org-relay-test-report-p (org-relay-sync-source 'vikunja)
-                  :clean t :op-counts '(:remote-deleted 1) :applied-count 1))
-        (should (org-relay-test-heading-p (list inbox :id "id-42")
-                  :todo "TODO" :relay-ref nil :relay-base nil))))))
+    (funcall run-case (lambda (_entry _ctx) nil) nil
+             (lambda (inbox _arch)
+               (should (org-relay-test-heading-p (list inbox :id "id-42")
+                         :todo "TODO" :relay-ref nil :relay-base nil))))))
 
 ;;; Section 9: Read-only feed and non-TODO property-driven contacts source
 
@@ -1109,9 +1053,8 @@
                         :clean t
                         :op-counts '(:update 1 :noop 1)
                         :applied-count 1))
-              (should (org-relay-test-item-p
-                       (gethash "c1" (org-relay-test-fake-backend-items backend))
-                       :extras '((email . "alice@new.example"))))
+              (should (org-relay-test-item-p (org-relay-test--remote backend "c1")
+                        :extras '((email . "alice@new.example"))))
               (should (org-relay-test-heading-p (list file :title "Alice Smith")
                         :prop '("EMAIL" . "alice@new.example")
                         :prop '("PHONE" . nil))))))))))
@@ -1153,9 +1096,8 @@
                   :sequence '(get update)
                   :none '(list-containers)
                   :has '(:method update :remote-id "1" :changed-fields (status))))
-        (should (org-relay-test-item-p
-                 (gethash "1" (org-relay-test-fake-backend-items backend))
-                 :status :done))
+        (should (org-relay-test-item-p (org-relay-test--remote backend "1")
+                  :status :done))
         ;; (b) Repeating heading suppresses inner org-auto-repeat-maybe call.
         (setf (org-relay-test-fake-backend-calls backend) nil)
         (with-current-buffer buf
@@ -1167,10 +1109,9 @@
                   :sequence '(get update)
                   :none '(list-containers)
                   :has '(:method update :remote-id "2" :changed-fields (start))))
-        (should (org-relay-test-item-p
-                 (gethash "2" (org-relay-test-fake-backend-items backend))
-                 :status :open
-                 :start (org-relay-test-date "2027-01-04")))
+        (should (org-relay-test-item-p (org-relay-test--remote backend "2")
+                  :status :open
+                  :start (org-relay-test-date "2027-01-04")))
         ;; (c) All guards return nil with zero backend calls.
         (setf (org-relay-test-fake-backend-calls backend) nil)
         (with-current-buffer buf
@@ -1249,9 +1190,8 @@
                    (r2 (call-interactively #'org-relay-sync-item-at-point)))
               (should (org-relay-test-report-p r2
                         :clean t :op-counts '(:update 1) :applied-count 1))
-              (should (org-relay-test-item-p
-                       (gethash "42" (org-relay-test-fake-backend-items backend))
-                       :title "Local")))))))))
+              (should (org-relay-test-item-p (org-relay-test--remote backend "42")
+                        :title "Local")))))))))
 
 (ert-deftest org-relay-push-new-at-point-precedence-and-reconciliation ()
   "Verify 5-tier container precedence, C-u prompt, and server reconciliation."
@@ -1303,9 +1243,8 @@
             (should (org-relay-test-report-p r1 :clean t :applied-count 1))
             (should (org-relay-test-calls-p backend
                       :sequence '(list-containers create)))
-            (should (org-relay-test-item-p
-                     (gethash "1" (org-relay-test-fake-backend-items backend))
-                     :container-id "23"))
+            (should (org-relay-test-item-p (org-relay-test--remote backend "1")
+                      :container-id "23"))
             ;; Server-populated tag reconciled + derived CATEGORY + dual hash!
             (should (org-relay-test-heading-p :point
                       :tags '("server_tag")
@@ -1319,16 +1258,14 @@
           (re-search-forward "T2 local-item")
           (beginning-of-line)
           (org-relay-push-new-at-point 'vikunja)
-          (should (org-relay-test-item-p
-                   (gethash "2" (org-relay-test-fake-backend-items backend))
-                   :container-id "10"))
+          (should (org-relay-test-item-p (org-relay-test--remote backend "2")
+                    :container-id "10"))
           ;; Tier 3: :default-container name "Inbox" resolves to ID "30".
           (re-search-forward "T3 default-name")
           (beginning-of-line)
           (org-relay-push-new-at-point 'vikunja)
-          (should (org-relay-test-item-p
-                   (gethash "3" (org-relay-test-fake-backend-items backend))
-                   :container-id "30"))
+          (should (org-relay-test-item-p (org-relay-test--remote backend "3")
+                    :container-id "30"))
           ;; Tier 4: prompt with full "Work > Backend" labels when no default.
           (setf (org-relay-source-default-container source) nil)
           (let ((offered nil))
@@ -1340,9 +1277,8 @@
               (beginning-of-line)
               (org-relay-push-new-at-point 'vikunja)
               (should (member "Work > Backend" offered))
-              (should (org-relay-test-item-p
-                       (gethash "4" (org-relay-test-fake-backend-items backend))
-                       :container-id "23"))))
+              (should (org-relay-test-item-p (org-relay-test--remote backend "4")
+                        :container-id "23"))))
           ;; C-u forces prompt even when :default-container is set!
           (setf (org-relay-source-default-container source) "Inbox")
           (let ((prompted nil))
@@ -1355,9 +1291,8 @@
               (let ((current-prefix-arg '(4)))
                 (org-relay-push-new-at-point 'vikunja))
               (should prompted)
-              (should (org-relay-test-item-p
-                       (gethash "5" (org-relay-test-fake-backend-items backend))
-                       :container-id "23")))))))
+              (should (org-relay-test-item-p (org-relay-test--remote backend "5")
+                        :container-id "23")))))))
     ;; Tier 5: nil when backend returns no containers (no prompt!).
     (org-relay-test-with-scenario
         (:files '(("inbox.org" :content "* TODO Flat task\n" :open t))
@@ -1369,9 +1304,8 @@
           (cl-letf (((symbol-function 'completing-read)
                      (lambda (&rest _) (error "Should not prompt"))))
             (org-relay-push-new-at-point 'vikunja))
-          (should (org-relay-test-item-p
-                   (gethash "1" (org-relay-test-fake-backend-items backend))
-                   :container-id nil)))))))
+          (should (org-relay-test-item-p (org-relay-test--remote backend "1")
+                    :container-id nil)))))))
 
 (ert-deftest org-relay-delete-and-unlink-at-point ()
   "Verify `delete-at-point' confirmation/preflight and local `unlink-at-point'."
@@ -1500,7 +1434,7 @@
         (should (org-relay-test-calls-p backend :none '(create update delete)))
         (should (org-relay-test-heading-p (list inbox :id "id-10")
                   :prop '("CATEGORY" . nil)))
-        (should (equal (alist-get 'vikunja (org-relay--read-cursors)) "cur-dry"))
+        (should (equal (org-relay-test--cursor) "cur-dry"))
         (should (buffer-live-p buf))
         (with-current-buffer buf
           (should (derived-mode-p 'org-relay-report-mode))

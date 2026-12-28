@@ -412,22 +412,15 @@ is nil."
     (let ((cookies (org-relay--extract-ts-cookies existing-str))
           (norm-zone (org-relay--normalize-zone zone)))
       (cond
-       ((null end)
+       ((or (null end)
+            (and (eq (car start) :date) (eq (car end) :date)
+                 (not (string< (cdr start) (cdr end)))))
         (org-relay--format-single-ts start cookies norm-zone))
-       ((and (eq (car start) :date) (eq (car end) :date))
-        (if (string< (cdr start) (cdr end))
-            (concat (org-relay--format-single-ts start cookies norm-zone)
-                    "--"
-                    (org-relay--format-single-ts end "" norm-zone))
-          (org-relay--format-single-ts start cookies norm-zone)))
-       ((and (eq (car start) :time) (eq (car end) :time))
-        (let ((d1 (format-time-string "%Y-%m-%d" (cdr start) norm-zone))
-              (d2 (format-time-string "%Y-%m-%d" (cdr end) norm-zone)))
-          (if (and (string= d1 d2) (>= (cdr end) (cdr start)))
-              (org-relay--format-single-ts start cookies norm-zone end)
-            (concat (org-relay--format-single-ts start cookies norm-zone)
-                    "--"
-                    (org-relay--format-single-ts end "" norm-zone)))))
+       ((and (eq (car start) :time) (eq (car end) :time)
+             (>= (cdr end) (cdr start))
+             (string= (format-time-string "%Y-%m-%d" (cdr start) norm-zone)
+                      (format-time-string "%Y-%m-%d" (cdr end) norm-zone)))
+        (org-relay--format-single-ts start cookies norm-zone end))
        (t
         (concat (org-relay--format-single-ts start cookies norm-zone)
                 "--"
@@ -520,29 +513,24 @@ defaults to `((\"TODO\") . (\"DONE\"))' when unbound."
         (done nil))
     (if (null raw)
         (cons '("TODO") '("DONE"))
-      (dolist (seq raw)
-        (let* ((items (if (symbolp (car seq)) (cdr seq) seq))
-               (bar (member "|" items))
-               (act-raw (if bar
-                            (cl-subseq items 0 (- (length items) (length bar)))
-                          (butlast items)))
-               (done-raw (if bar
-                             (cdr bar)
-                           (last items))))
-          (dolist (kw act-raw)
-            (when (stringp kw)
-              (push (if (string-match "\\`\\([^(]+\\)(" kw)
-                        (match-string 1 kw)
-                      kw)
-                    active)))
-          (dolist (kw done-raw)
-            (when (stringp kw)
-              (push (if (string-match "\\`\\([^(]+\\)(" kw)
-                        (match-string 1 kw)
-                      kw)
-                    done)))))
-      (cons (delete-dups (nreverse active))
-            (delete-dups (nreverse done))))))
+      (cl-flet ((strip-kws (kws)
+                  (delq nil
+                        (mapcar (lambda (kw)
+                                  (when (stringp kw)
+                                    (if (string-match "\\`\\([^(]+\\)(" kw)
+                                        (match-string 1 kw)
+                                      kw)))
+                                kws))))
+        (dolist (seq raw)
+          (let* ((items (if (symbolp (car seq)) (cdr seq) seq))
+                 (bar (member "|" items))
+                 (act-raw (if bar
+                              (cl-subseq items 0 (- (length items) (length bar)))
+                            (butlast items)))
+                 (done-raw (if bar (cdr bar) (last items))))
+            (setq active (nconc active (strip-kws act-raw))
+                  done (nconc done (strip-kws done-raw))))))
+      (cons (delete-dups active) (delete-dups done)))))
 
 (defun org-relay--parse-ref (str)
   "Parse `:RELAY_REF:' string STR into `(SOURCE-SYM . REMOTE-ID)' or nil.
@@ -677,8 +665,7 @@ when SUPPORTED is nil or no ancestor is supported."
                                supported-statuses))
     ('tags
      (when value
-       (sort (delete-dups
-              (mapcar (lambda (tag) (substring-no-properties tag)) value))
+       (sort (delete-dups (mapcar #'substring-no-properties value))
              #'string<)))
     ('body
      (org-relay--normalize-body value))
@@ -1054,55 +1041,41 @@ semantics, policies, and mappers."
                      (lh (org-relay--hash-field field lval supported))
                      (rh (org-relay--hash-field field rval supported))
                      (base-cell (assq field baseline))
-                     (ro-p (org-relay--field-read-only-p field ro-spec)))
-                (if (null base-cell)
-                    (progn
-                      (setq needs-baseline-refresh t)
-                      (unless (equal lh rh)
-                        (let ((choice (org-relay--resolve-conflict
-                                       policy field lval rval ctx)))
-                          (cond
-                           ((eq choice :remote)
-                            (push field pull-fields))
-                           ((and (eq choice :local) (not ro-p))
-                            (push field push-fields))
-                           (t
-                            (push (list field lval rval) conflicts))))))
-                  (let* ((base-val (cdr base-cell))
-                         (local-changed
-                          (not (equal lh (org-relay--base-local-hash base-val))))
-                         (remote-changed
-                          (not (equal rh (org-relay--base-remote-hash base-val))))
-                         (sides-same (equal lh rh)))
-                    (cond
-                     ;; Row 1: unchanged on both sides.
-                     ((and (not local-changed) (not remote-changed))
-                      nil)
-                     ;; Row 2: identical edit on both sides -> baseline refresh.
-                     ((and local-changed remote-changed sides-same)
-                      (setq needs-baseline-refresh t))
-                     ;; Row 3: remote-only edit -> pull.
-                     ((and (not local-changed) remote-changed)
-                      (push field pull-fields))
-                     ;; Row 4: local-only edit -> push unless read-only.
-                     ((and local-changed (not remote-changed))
-                      (if ro-p
-                          (push (format
-                                 "Skipped local edit to read-only field `%s' on %s"
-                                 field remote-id)
-                                warnings)
-                        (push field push-fields)))
-                     ;; Row 5: both sides changed differently -> conflict policy.
-                     (t
-                      (let ((choice (org-relay--resolve-conflict
-                                     policy field lval rval ctx)))
-                        (cond
-                         ((eq choice :remote)
-                          (push field pull-fields))
-                         ((and (eq choice :local) (not ro-p))
-                          (push field push-fields))
-                         (t
-                          (push (list field lval rval) conflicts))))))))))
+                     (ro-p (org-relay--field-read-only-p field ro-spec))
+                     (local-changed
+                      (or (null base-cell)
+                          (not (equal lh (org-relay--base-local-hash
+                                          (cdr base-cell))))))
+                     (remote-changed
+                      (or (null base-cell)
+                          (not (equal rh (org-relay--base-remote-hash
+                                          (cdr base-cell)))))))
+                (cond
+                 ;; Missing baseline with matching values, or identical edit on both sides.
+                 ((and local-changed remote-changed (equal lh rh))
+                  (setq needs-baseline-refresh t))
+                 ;; Unchanged on both sides.
+                 ((and (not local-changed) (not remote-changed))
+                  nil)
+                 ;; Remote-only edit -> pull.
+                 ((and (not local-changed) remote-changed)
+                  (push field pull-fields))
+                 ;; Local-only edit -> push unless read-only.
+                 ((and local-changed (not remote-changed))
+                  (if ro-p
+                      (push (format
+                             "Skipped local edit to read-only field `%s' on %s"
+                             field remote-id)
+                            warnings)
+                    (push field push-fields)))
+                 ;; Missing baseline with differing values, or both sides changed differently.
+                 (t
+                  (when (null base-cell)
+                    (setq needs-baseline-refresh t))
+                  (pcase (org-relay--resolve-conflict policy field lval rval ctx)
+                    (:remote (push field pull-fields))
+                    ((and :local (guard (not ro-p))) (push field push-fields))
+                    (_ (push (list field lval rval) conflicts)))))))
             (setq push-fields (nreverse push-fields)
                   pull-fields (nreverse pull-fields)
                   conflicts (nreverse conflicts)
@@ -1169,29 +1142,22 @@ list of `org-relay-op' structs without performing any I/O."
       (puthash did t deleted-set))
     ;; Pass 1: filter out foreign sources and count :RELAY_REF: / :ID:.
     (dolist (entry entries)
-      (let ((ref-str (org-relay-entry-prop entry "RELAY_REF"))
-            (id (org-relay-entry-prop entry "ID")))
-        (if (null ref-str)
-            (progn
-              (when (and id (not (string-blank-p id)))
-                (puthash id (1+ (gethash id id-counts 0)) id-counts))
-              (push (list :unlinked entry id) relevant))
-          (let ((parsed (org-relay--parse-ref ref-str)))
-            (cond
-             ((null parsed)
-              (when (and id (not (string-blank-p id)))
-                (puthash id (1+ (gethash id id-counts 0)) id-counts))
-              (push (list :malformed-ref entry ref-str) relevant))
-             ((not (eq (car parsed) source-name))
-              ;; Foreign-source heading: ignore completely.
-              nil)
-             (t
-              (let ((rid (cdr parsed)))
-                (puthash rid t seen-remote-ids)
-                (puthash rid (1+ (gethash rid ref-counts 0)) ref-counts)
-                (when (and id (not (string-blank-p id)))
-                  (puthash id (1+ (gethash id id-counts 0)) id-counts))
-                (push (list :linked entry ref-str rid id) relevant))))))))
+      (let* ((ref-str (org-relay-entry-prop entry "RELAY_REF"))
+             (id (org-relay-entry-prop entry "ID"))
+             (parsed (and ref-str (org-relay--parse-ref ref-str))))
+        (unless (and parsed (not (eq (car parsed) source-name)))
+          (when (and id (not (string-blank-p id)))
+            (cl-incf (gethash id id-counts 0)))
+          (cond
+           ((null ref-str)
+            (push (list :unlinked entry id) relevant))
+           ((null parsed)
+            (push (list :malformed-ref entry ref-str) relevant))
+           (t
+            (let ((rid (cdr parsed)))
+              (puthash rid t seen-remote-ids)
+              (cl-incf (gethash rid ref-counts 0))
+              (push (list :linked entry ref-str rid id) relevant)))))))
     ;; Pass 2: validate integrity and plan each relevant local entry.
     (dolist (rec (nreverse relevant))
       (pcase rec

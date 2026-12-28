@@ -46,13 +46,7 @@
 (defun org-relay-model-test--ctx (&rest source-args)
   "Build a `ctx' plist from SOURCE-ARGS with a default fake backend."
   (let* ((containers (plist-get source-args :containers))
-         (cleaned (let ((tail source-args) (out nil))
-                    (while tail
-                      (unless (eq (car tail) :containers)
-                        (push (car tail) out)
-                        (push (cadr tail) out))
-                      (setq tail (cddr tail)))
-                    (nreverse out)))
+         (cleaned (org-relay--plist-without source-args :containers))
          (name (or (plist-get cleaned :name) 'vikunja))
          (backend (or (plist-get cleaned :backend)
                       (org-relay-test-fake-backend-create)))
@@ -253,38 +247,17 @@
            (ctx-explicit (org-relay-model-test--ctx
                           :map '(:todo-read (("CANCELLED" . :cancelled)
                                              ("TODO" . :in-progress)
-                                             (nil . :open))))))
-      (should (org-relay-test-item-p
-               (org-relay-default-entry->item
-                (org-relay-test-entry :title "Active" :todo "INPROGRESS")
-                ctx-fallback)
-               :status :open))
-      (should (org-relay-test-item-p
-               (org-relay-default-entry->item
-                (org-relay-test-entry :title "Closed" :todo "CANCELLED")
-                ctx-fallback)
-               :status :done))
-      (should (org-relay-test-item-p
-               (org-relay-default-entry->item
-                (org-relay-test-entry :title "Plain" :todo nil)
-                ctx-fallback)
-               :status nil))
+                                             (nil . :open)))))
+           (to-item (lambda (todo ctx)
+                      (org-relay-default-entry->item
+                       (org-relay-test-entry :title "T" :todo todo) ctx))))
+      (should (org-relay-test-item-p (funcall to-item "INPROGRESS" ctx-fallback) :status :open))
+      (should (org-relay-test-item-p (funcall to-item "CANCELLED" ctx-fallback) :status :done))
+      (should (org-relay-test-item-p (funcall to-item nil ctx-fallback) :status nil))
       ;; Explicit :todo-read takes precedence over global fallback, including nil key.
-      (should (org-relay-test-item-p
-               (org-relay-default-entry->item
-                (org-relay-test-entry :title "C" :todo "CANCELLED")
-                ctx-explicit)
-               :status :cancelled))
-      (should (org-relay-test-item-p
-               (org-relay-default-entry->item
-                (org-relay-test-entry :title "T" :todo "TODO")
-                ctx-explicit)
-               :status :in-progress))
-      (should (org-relay-test-item-p
-               (org-relay-default-entry->item
-                (org-relay-test-entry :title "P" :todo nil)
-                ctx-explicit)
-               :status :open)))))
+      (should (org-relay-test-item-p (funcall to-item "CANCELLED" ctx-explicit) :status :cancelled))
+      (should (org-relay-test-item-p (funcall to-item "TODO" ctx-explicit) :status :in-progress))
+      (should (org-relay-test-item-p (funcall to-item nil ctx-explicit) :status :open)))))
 
 (ert-deftest org-relay-model-default-mappers ()
   "Default mappers handle priorities, tags, ranges, explicit nil todo, and properties."
@@ -516,9 +489,7 @@
               :kind :noop :entry-id "id-filt"))
     ;; Unlinked entry plans :export.
     (should (cl-some (lambda (o)
-                       (and (eq (org-relay-op-kind o) :export)
-                            (equal (org-relay-entry-prop (org-relay-op-entry o) "ID")
-                                   "id-exp")))
+                       (org-relay-test-op-p o :kind :export :entry-id "id-exp"))
                      ops))
     ;; Errored remote-id "10" must NOT be imported; default import filter imports 20,21,22 only.
     (should (equal (mapcar (lambda (o)
@@ -532,52 +503,33 @@
   "Verify all 5 3-way truth-table rows and missing `:RELAY_BASE:' behavior."
   (let* ((ctx (org-relay-model-test--ctx :owned-fields '(title priority)))
          (base (org-relay-item-create :remote-id "1" :title "Base" :priority 2))
-         ;; Row 1: same/same/same -> :noop.
-         (op-noop (org-relay-test-only-op
-                   (org-relay-plan-sync
-                    (list (org-relay-test-synced-entry base :ctx ctx))
-                    (list base) nil ctx :full)))
-         ;; Row 2: changed/changed/same -> baseline-only :update.
          (same-edit (org-relay-item-create :remote-id "1" :title "Agreed" :priority 2))
-         (op-agree (org-relay-test-only-op
-                    (org-relay-plan-sync
-                     (list (org-relay-test-synced-entry base :ctx ctx :title "Agreed"))
-                     (list same-edit) nil ctx :full)))
-         ;; Row 3: same/changed/diff -> pull-only :update.
          (rem-edit (org-relay-item-create :remote-id "1" :title "Remote" :priority 2))
-         (op-pull (org-relay-test-only-op
-                   (org-relay-plan-sync
-                    (list (org-relay-test-synced-entry base :ctx ctx))
-                    (list rem-edit) nil ctx :full)))
-         ;; Row 4: changed/same/diff -> push-only :update.
-         (op-push (org-relay-test-only-op
-                   (org-relay-plan-sync
-                    (list (org-relay-test-synced-entry base :ctx ctx :title "Local"))
-                    (list base) nil ctx :full)))
-         ;; Row 5: changed/changed/diff -> :conflict.
-         (op-conf (org-relay-test-only-op
-                   (org-relay-plan-sync
-                    (list (org-relay-test-synced-entry base :ctx ctx :title "Local"))
-                    (list rem-edit) nil ctx :full)))
-         ;; Missing :RELAY_BASE: with matching fields -> baseline-only :update.
-         (op-nobase-ok (org-relay-test-only-op
-                        (org-relay-plan-sync
-                         (list (org-relay-test-synced-entry base :ctx ctx :relay-base nil))
-                         (list base) nil ctx :full)))
-         ;; Missing :RELAY_BASE: with differing fields -> :conflict.
-         (op-nobase-conf (org-relay-test-only-op
-                          (org-relay-plan-sync
-                           (list (org-relay-test-synced-entry base :ctx ctx :relay-base nil))
-                           (list rem-edit) nil ctx :full))))
-    (should (org-relay-test-op-p op-noop :kind :noop :push nil :pull nil))
-    (should (org-relay-test-op-p op-agree :kind :update :push nil :pull nil :org-patch nil))
-    (should (org-relay-test-op-p op-pull :kind :update :push nil :pull '(title)))
-    (should (org-relay-test-op-p op-push :kind :update :push '(title) :pull nil))
-    (should (org-relay-test-op-p op-conf :kind :conflict
-              :conflicts '((title "Local" "Remote"))))
-    (should (org-relay-test-op-p op-nobase-ok :kind :update :push nil :pull nil))
-    (should (org-relay-test-op-p op-nobase-conf :kind :conflict
-              :conflict-fields '(title)))))
+         (plan (lambda (remote &rest entry-args)
+                 (org-relay-test-only-op
+                  (org-relay-plan-sync
+                   (list (apply #'org-relay-test-synced-entry base :ctx ctx entry-args))
+                   (list remote) nil ctx :full)))))
+    ;; Row 1: same/same/same -> :noop.
+    (should (org-relay-test-op-p (funcall plan base) :kind :noop :push nil :pull nil))
+    ;; Row 2: changed/changed/same -> baseline-only :update.
+    (should (org-relay-test-op-p (funcall plan same-edit :title "Agreed")
+              :kind :update :push nil :pull nil :org-patch nil))
+    ;; Row 3: same/changed/diff -> pull-only :update.
+    (should (org-relay-test-op-p (funcall plan rem-edit)
+              :kind :update :push nil :pull '(title)))
+    ;; Row 4: changed/same/diff -> push-only :update.
+    (should (org-relay-test-op-p (funcall plan base :title "Local")
+              :kind :update :push '(title) :pull nil))
+    ;; Row 5: changed/changed/diff -> :conflict.
+    (should (org-relay-test-op-p (funcall plan rem-edit :title "Local")
+              :kind :conflict :conflicts '((title "Local" "Remote"))))
+    ;; Missing :RELAY_BASE: with matching fields -> baseline-only :update.
+    (should (org-relay-test-op-p (funcall plan base :relay-base nil)
+              :kind :update :push nil :pull nil))
+    ;; Missing :RELAY_BASE: with differing fields -> :conflict.
+    (should (org-relay-test-op-p (funcall plan rem-edit :relay-base nil)
+              :kind :conflict :conflict-fields '(title)))))
 
 (ert-deftest org-relay-model-merges-non-overlapping-edits-with-dual-hash-body ()
   "Push local priority and pull remote due while lossy dual-hash body stays clean."
