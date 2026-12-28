@@ -656,6 +656,576 @@ configure state and fault injection."
 (cl-defmethod org-relay-backend-supported-statuses ((backend org-relay-test-fake-backend))
   (org-relay-test-fake-backend-supported-statuses backend))
 
+;;; Section 5: Org heading builder, lazy-Org heading matcher, and vault/scenario macros
+
+(declare-function org-mode "org" ())
+(declare-function org-back-to-heading "org" (&optional invisible-ok))
+(declare-function org-before-first-heading-p "org" ())
+(declare-function org-current-level "org" ())
+(declare-function org-end-of-subtree "org" (&optional invisible-ok to-heading element))
+(declare-function outline-next-heading "outline" ())
+(declare-function org-element-at-point "org-element" (&optional pom cached-only))
+(declare-function org-element-property "org-element-ast" (property node))
+(declare-function org-relay-org--read-entry-at-point "org-relay-org" ())
+(declare-function org-relay-org--goto-id-in-buffer "org-relay-org" (org-id))
+(declare-function org-relay-locator-files "org-relay-org" (&optional files))
+
+(defvar org-todo-keywords)
+(defvar org-priority-highest)
+(defvar org-priority-lowest)
+(defvar org-priority-default)
+(defvar org-log-done)
+(defvar org-adapt-indentation)
+(defvar org-trigger-hook)
+(defvar org-after-todo-state-change-hook)
+(defvar org-blocker-hook)
+(defvar org-todo-state-tags-triggers)
+(defvar org-clock-out-when-done)
+(defvar org-id-locations)
+(defvar org-id-locations-file)
+(defvar org-id-track-globally)
+(defvar org-agenda-files)
+(defvar org-archive-location)
+(defvar org-inhibit-startup)
+(defvar org-relay-sources)
+(defvar org-relay-locator)
+(defvar org-relay-conflict-policy)
+(defvar org-relay-remote-delete-policy)
+(defvar org-relay-save-buffers)
+(defvar org-relay-cursor-file)
+
+(defun org-relay-test--format-priority-cookie (prio)
+  "Format integer priority PRIO as \"[#2]\" or \"[#A]\"."
+  (cond
+   ((and (integerp prio) (<= 0 prio 64)) (format "[#%d]" prio))
+   ((and (integerp prio) (<= ?A prio ?Z)) (format "[#%c]" prio))
+   (t (error "Invalid test priority: %S" prio))))
+
+(defun org-relay-test--ensure-trailing-nl (str)
+  "Return STR with a trailing newline appended if not already present."
+  (if (string-suffix-p "\n" str) str (concat str "\n")))
+
+(cl-defun org-relay-test-org-heading
+    (&key (level 1) todo priority title tags
+          planning scheduled deadline closed
+          id relay-ref relay-base props
+          base-item remote-base-item source-name ctx
+          owned-fields supported-statuses
+          logbook drawers body subheadings)
+  "Render a pure Org heading string from declarative keyword arguments.
+LEVEL defaults to 1.  TODO, PRIORITY, TITLE, TAGS, PLANNING (or
+SCHEDULED/DEADLINE/CLOSED), ID, RELAY-REF, RELAY-BASE, PROPS,
+BASE-ITEM, REMOTE-BASE-ITEM, SOURCE-NAME, CTX, OWNED-FIELDS,
+SUPPORTED-STATUSES, LOGBOOK, DRAWERS, BODY, and SUBHEADINGS build a
+complete heading string ending in a newline without loading `org'."
+  (let* ((source (plist-get ctx :source))
+         (eff-src (or source-name (and source (org-relay-source-name source))
+                      'test))
+         (eff-owned (or owned-fields
+                        (and source (org-relay--effective-owned-fields source))
+                        '(title status priority tags start due body)))
+         (eff-supported
+          (cond
+           (supported-statuses supported-statuses)
+           (source (org-relay-backend-supported-statuses
+                    (org-relay-source-backend source)))
+           (t '(:open :done))))
+         (rid (and base-item (org-relay-item-remote-id base-item)))
+         (eff-id (or id (when (and base-item rid
+                                   (not (assoc-string "ID" props t)))
+                          (concat "id-" rid))))
+         (eff-ref (or relay-ref
+                      (when (and base-item rid)
+                        (org-relay--format-ref eff-src rid))))
+         (eff-base (or relay-base
+                       (when base-item
+                         (org-relay--format-baseline
+                          (org-relay--compute-baseline
+                           base-item (or remote-base-item base-item)
+                           eff-owned eff-supported)))))
+         (head-parts (delq nil
+                           (list (make-string level ?*)
+                                 todo
+                                 (when priority
+                                   (org-relay-test--format-priority-cookie
+                                    priority))
+                                 title
+                                 (when tags
+                                   (concat ":" (string-join tags ":") ":")))))
+         (plan-line (or planning
+                        (let ((toks (delq nil
+                                          (list (when scheduled
+                                                  (concat "SCHEDULED: "
+                                                          scheduled))
+                                                (when deadline
+                                                  (concat "DEADLINE: "
+                                                          deadline))
+                                                (when closed
+                                                  (concat "CLOSED: "
+                                                          closed))))))
+                          (when toks (string-join toks " ")))))
+         (extra-props (delq nil
+                            (list (when eff-id (cons "ID" eff-id))
+                                  (when eff-ref (cons "RELAY_REF" eff-ref))
+                                  (when eff-base (cons "RELAY_BASE" eff-base)))))
+         (all-props (org-relay-test--merge-props props extra-props))
+         (chunks (list (concat (string-join head-parts " ") "\n"))))
+    (when plan-line
+      (push (org-relay-test--ensure-trailing-nl plan-line) chunks))
+    (when all-props
+      (push ":PROPERTIES:\n" chunks)
+      (dolist (cell all-props)
+        (push (format ":%s: %s\n" (car cell) (cdr cell)) chunks))
+      (push ":END:\n" chunks))
+    (when logbook
+      (push ":LOGBOOK:\n" chunks)
+      (push (org-relay-test--ensure-trailing-nl logbook) chunks)
+      (push ":END:\n" chunks))
+    (dolist (dr drawers)
+      (push (format ":%s:\n" (car dr)) chunks)
+      (push (org-relay-test--ensure-trailing-nl (cdr dr)) chunks)
+      (push ":END:\n" chunks))
+    (when body
+      (push (org-relay-test--ensure-trailing-nl body) chunks))
+    (dolist (sub subheadings)
+      (push (org-relay-test--ensure-trailing-nl sub) chunks))
+    (apply #'concat (nreverse chunks))))
+
+(defun org-relay-test--read-logbook-at-point ()
+  "Return raw contents of `:LOGBOOK:' drawer under heading at point, or nil."
+  (save-excursion
+    (org-back-to-heading t)
+    (let ((end (save-excursion (outline-next-heading) (point)))
+          (case-fold-search t))
+      (forward-line 1)
+      (when (re-search-forward "^[ \t]*:LOGBOOK:[ \t]*$" end t)
+        (forward-line 1)
+        (let ((beg (point)))
+          (when (re-search-forward "^[ \t]*:END:[ \t]*$" end t)
+            (let ((raw (buffer-substring-no-properties
+                        beg (line-beginning-position))))
+              (replace-regexp-in-string "\n\\'" "" raw))))))))
+
+(defun org-relay-test--read-subheadings-at-point ()
+  "Return list of direct child heading titles under heading at point."
+  (save-excursion
+    (org-back-to-heading t)
+    (let* ((child-level (1+ (org-current-level)))
+           (re (format "^\\*\\{%d\\} " child-level))
+           (end (save-excursion (org-end-of-subtree t t) (point)))
+           (titles nil))
+      (forward-line 1)
+      (while (re-search-forward re end t)
+        (beginning-of-line)
+        (let ((raw (or (org-element-property :raw-value (org-element-at-point))
+                       "")))
+          (push (substring-no-properties raw) titles))
+        (end-of-line))
+      (nreverse titles))))
+
+(defun org-relay-test--snapshot-heading-at-point ()
+  "Read a snapshot plist of the Org heading at point."
+  (save-excursion
+    (if (org-before-first-heading-p)
+        (list :exists nil)
+      (org-back-to-heading t)
+      (let* ((el (org-element-at-point))
+             (entry (org-relay-org--read-entry-at-point))
+             (closed-el (org-element-property :closed el))
+             (closed (when (and closed-el
+                                (org-element-property :raw-value closed-el))
+                       (substring-no-properties
+                        (org-element-property :raw-value closed-el)))))
+        (list :exists t
+              :level (org-current-level)
+              :entry entry
+              :closed closed
+              :logbook (org-relay-test--read-logbook-at-point)
+              :subheadings (org-relay-test--read-subheadings-at-point))))))
+
+(defun org-relay-test--goto-title-in-buffer (regexp)
+  "Move point to first heading whose raw title matches REGEXP, or return nil."
+  (let ((found nil))
+    (save-excursion
+      (goto-char (point-min))
+      (while (and (not found) (re-search-forward "^\\*+ " nil t))
+        (beginning-of-line)
+        (let ((raw (or (org-element-property :raw-value (org-element-at-point))
+                       "")))
+          (if (string-match-p regexp raw)
+              (setq found (point))
+            (end-of-line)))))
+    (when found
+      (goto-char found)
+      found)))
+
+(defun org-relay-test--inspect-heading (target)
+  "Inspect Org heading designated by TARGET and return a snapshot plist.
+TARGET is `:point' or `(list FILE-OR-BUF :id ID | :title REGEXP)'."
+  (require 'org)
+  (require 'org-relay-org)
+  (cond
+   ((eq target :point)
+    (org-relay-test--snapshot-heading-at-point))
+   ((and (listp target) (= (length target) 3))
+    (let* ((loc (nth 0 target))
+           (kind (nth 1 target))
+           (key (nth 2 target))
+           (inspect-fn
+            (lambda ()
+              (save-excursion
+                (save-restriction
+                  (widen)
+                  (let ((pos (pcase kind
+                               (:id (org-relay-org--goto-id-in-buffer key))
+                               (:title (org-relay-test--goto-title-in-buffer key))
+                               (_ (error "Unknown heading selector: %S" kind)))))
+                    (if pos
+                        (org-relay-test--snapshot-heading-at-point)
+                      (list :exists nil))))))))
+      (cond
+       ((bufferp loc)
+        (if (buffer-live-p loc)
+            (with-current-buffer loc (funcall inspect-fn))
+          (list :exists nil)))
+       ((stringp loc)
+        (if-let* ((vis (find-buffer-visiting loc)))
+            (with-current-buffer vis (funcall inspect-fn))
+          (if (file-exists-p loc)
+              (with-temp-buffer
+                (insert-file-contents loc)
+                (let ((org-inhibit-startup t))
+                  (delay-mode-hooks (org-mode)))
+                (funcall inspect-fn))
+            (list :exists nil))))
+       (t (error "Invalid heading target location: %S" loc)))))
+   (t (error "Invalid heading target: %S" target))))
+
+(defconst org-relay-test--heading-extractors
+  (list (cons :exists       (lambda (s) (plist-get s :exists)))
+        (cons :level        (lambda (s) (plist-get s :level)))
+        (cons :outline-path (lambda (s)
+                              (org-relay-entry-outline-path
+                               (plist-get s :entry))))
+        (cons :title        (lambda (s)
+                              (org-relay-entry-title (plist-get s :entry))))
+        (cons :todo         (lambda (s)
+                              (org-relay-entry-todo (plist-get s :entry))))
+        (cons :priority     (lambda (s)
+                              (org-relay-entry-priority (plist-get s :entry))))
+        (cons :tags         (lambda (s)
+                              (org-relay-entry-tags (plist-get s :entry))))
+        (cons :scheduled    (lambda (s)
+                              (org-relay-entry-scheduled (plist-get s :entry))))
+        (cons :deadline     (lambda (s)
+                              (org-relay-entry-deadline (plist-get s :entry))))
+        (cons :closed       (lambda (s) (plist-get s :closed)))
+        (cons :prop         (cons :check
+                                  (lambda (s pair)
+                                    (let* ((k (car pair))
+                                           (exp (cdr pair))
+                                           (act (org-relay-entry-prop
+                                                 (plist-get s :entry) k)))
+                                      (when-let* ((d (org-relay-test--match-value
+                                                      act exp)))
+                                        (list :prop k :expected exp
+                                              :actual act :detail d))))))
+        (cons :relay-ref    (lambda (s)
+                              (org-relay-entry-prop (plist-get s :entry)
+                                                    "RELAY_REF")))
+        (cons :relay-base   (lambda (s)
+                              (org-relay-entry-prop (plist-get s :entry)
+                                                    "RELAY_BASE")))
+        (cons :body         (lambda (s)
+                              (org-relay-entry-body (plist-get s :entry))))
+        (cons :logbook      (lambda (s) (plist-get s :logbook)))
+        (cons :subheadings  (lambda (s) (plist-get s :subheadings))))
+  "Field extractors for `org-relay-test-heading-p'.")
+
+(defun org-relay-test--explain-heading (target &rest specs)
+  "Explain why Org heading TARGET does not match SPECS, or return nil."
+  (unless (zerop (% (length specs) 2))
+    (error "org-relay-test-heading-p: odd-length spec list: %S" specs))
+  (let ((tail specs))
+    (while tail
+      (unless (assq (car tail) org-relay-test--heading-extractors)
+        (error "org-relay-test-heading-p: unrecognized spec keyword %S"
+               (car tail)))
+      (setq tail (cddr tail))))
+  (let ((snap (org-relay-test--inspect-heading target)))
+    (if (not (plist-get snap :exists))
+        (if (equal specs '(:exists nil))
+            nil
+          (list :matcher 'org-relay-test-heading-p
+                :target target
+                :exists nil))
+      (org-relay-test--check-specs
+       'org-relay-test-heading-p snap #'org-relay-test--plist-p 'heading-snapshot
+       org-relay-test--heading-extractors specs))))
+
+(defun org-relay-test-heading-p (target &rest specs)
+  "Return non-nil when Org heading TARGET satisfies SPECS.
+TARGET is `:point' or `(list FILE-OR-BUF :id ID | :title REGEXP)'."
+  (null (apply #'org-relay-test--explain-heading target specs)))
+(put 'org-relay-test-heading-p 'ert-explainer #'org-relay-test--explain-heading)
+
+(defun org-relay-test--call-with-org-buffer (content-or-opts fn)
+  "Run zero-arg FN inside an isolated temp `org-mode' buffer for CONTENT-OR-OPTS."
+  (require 'org)
+  (let* ((opts (if (stringp content-or-opts)
+                   (list :content content-or-opts)
+                 content-or-opts))
+         (content (or (plist-get opts :content) ""))
+         (point-at (plist-get opts :point-at))
+         (org-todo-keywords
+          (if (plist-member opts :todo-keywords)
+              (plist-get opts :todo-keywords)
+            '((sequence "TODO(t)" "INPROGRESS(i)" "BLOCKED(b)" "|"
+                        "DONE(d)" "CANCELLED(c)" "DECLINED(x)"))))
+         (org-priority-highest
+          (if (plist-member opts :priority-highest)
+              (plist-get opts :priority-highest)
+            0))
+         (org-priority-lowest
+          (if (plist-member opts :priority-lowest)
+              (plist-get opts :priority-lowest)
+            4))
+         (org-priority-default
+          (if (plist-member opts :priority-default)
+              (plist-get opts :priority-default)
+            2))
+         (org-log-done
+          (if (plist-member opts :log-done)
+              (plist-get opts :log-done)
+            'time))
+         (org-adapt-indentation nil)
+         (org-trigger-hook nil)
+         (org-after-todo-state-change-hook nil)
+         (org-blocker-hook nil)
+         (org-todo-state-tags-triggers nil)
+         (org-clock-out-when-done nil)
+         (org-id-track-globally nil)
+         (buf (generate-new-buffer " *org-relay-test-org*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (insert content)
+          (org-mode)
+          (goto-char (point-min))
+          (cond
+           (point-at
+            (re-search-forward point-at)
+            (beginning-of-line))
+           ((re-search-forward "^\\*+ " nil t)
+            (beginning-of-line)))
+          (funcall fn))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (set-buffer-modified-p nil))
+        (kill-buffer buf)))))
+
+(defmacro org-relay-test-with-org-buffer (content-or-opts &rest body)
+  "Run BODY in an isolated temp `org-mode' buffer built from CONTENT-OR-OPTS."
+  (declare (indent 1) (debug (form body)))
+  `(org-relay-test--call-with-org-buffer
+    ,content-or-opts
+    (lambda () ,@body)))
+
+(defun org-relay-test-vault-file (vault rel-path)
+  "Return expanded truename path for REL-PATH inside VAULT directory."
+  (expand-file-name rel-path (file-truename vault)))
+
+(defun org-relay-test--index-ids-in-string (str file-truename id-table)
+  "Record heading-level `:ID:' properties in STR into ID-TABLE for FILE-TRUENAME."
+  (with-temp-buffer
+    (insert str)
+    (goto-char (point-min))
+    (let ((first-heading (save-excursion
+                           (when (re-search-forward "^\\*+ " nil t)
+                             (match-beginning 0))))
+          (case-fold-search t))
+      (when first-heading
+        (goto-char first-heading)
+        (while (re-search-forward "^[ \t]*:ID:[ \t]+\\([^ \t\r\n]+\\)" nil t)
+          (puthash (match-string-no-properties 1) file-truename id-table))))))
+
+(defun org-relay-test--call-with-vault (file-specs fn)
+  "Materialize FILE-SPECS in a temp vault directory and invoke FN with its path."
+  (require 'org)
+  (require 'org-id)
+  (let* ((vault (file-truename (make-temp-file "org-relay-vault-" t)))
+         (id-table (make-hash-table :test #'equal))
+         (agenda-files nil)
+         (org-todo-keywords
+          '((sequence "TODO(t)" "INPROGRESS(i)" "BLOCKED(b)" "|"
+                      "DONE(d)" "CANCELLED(c)" "DECLINED(x)")))
+         (org-priority-highest 0)
+         (org-priority-lowest 4)
+         (org-priority-default 2)
+         (org-log-done 'time)
+         (org-adapt-indentation nil)
+         (org-trigger-hook nil)
+         (org-after-todo-state-change-hook nil)
+         (org-blocker-hook nil)
+         (org-todo-state-tags-triggers nil)
+         (org-clock-out-when-done nil)
+         (org-id-locations id-table)
+         (org-id-locations-file (expand-file-name ".org-id-locations" vault))
+         (org-id-track-globally t)
+         (org-archive-location "%s_archive::")
+         (org-relay-cursor-file (expand-file-name ".cursors.eld" vault))
+         (org-relay-sources nil)
+         (org-relay-locator nil)
+         (org-relay-conflict-policy :error)
+         (org-relay-remote-delete-policy :unlink)
+         (org-relay-save-buffers :opened-only))
+    (unwind-protect
+        (progn
+          (dolist (spec file-specs)
+            (let* ((rel (car spec))
+                   (full (expand-file-name rel vault))
+                   (dir (file-name-directory full))
+                   (rest (cdr spec)))
+              (when (and dir (not (file-directory-p dir)))
+                (make-directory dir t))
+              (cond
+               ((and (= (length rest) 1) (stringp (car rest)))
+                (let ((content (car rest)))
+                  (with-temp-file full (insert content))
+                  (unless (string-match-p "\\.sync-conflict-"
+                                          (file-name-nondirectory full))
+                    (org-relay-test--index-ids-in-string content full id-table)
+                    (when (string-suffix-p ".org" full)
+                      (push full agenda-files)))))
+               ((plist-member rest :symlink)
+                (let ((target (expand-file-name (plist-get rest :symlink) vault)))
+                  (make-symbolic-link target full)))
+               (t
+                (let ((content (or (plist-get rest :content) ""))
+                      (open-p (plist-get rest :open))
+                      (modified (plist-get rest :modified))
+                      (ro-p (plist-get rest :read-only)))
+                  (with-temp-file full (insert content))
+                  (unless (string-match-p "\\.sync-conflict-"
+                                          (file-name-nondirectory full))
+                    (org-relay-test--index-ids-in-string
+                     (or modified content) full id-table)
+                    (when (string-suffix-p ".org" full)
+                      (push full agenda-files)))
+                  (when (or open-p modified ro-p)
+                    (let ((buf (find-file-noselect full)))
+                      (with-current-buffer buf
+                        (unless (derived-mode-p 'org-mode)
+                          (org-mode))
+                        (when modified
+                          (erase-buffer)
+                          (insert modified))
+                        (when ro-p
+                          (setq buffer-read-only t))))))))))
+          (let ((org-agenda-files (nreverse agenda-files)))
+            (funcall fn vault)))
+      (let ((prefix (file-name-as-directory vault)))
+        (dolist (buf (buffer-list))
+          (when-let* ((bf (buffer-file-name buf)))
+            (let ((tn (condition-case nil
+                          (file-truename (expand-file-name bf))
+                        (error (expand-file-name bf)))))
+              (when (string-prefix-p prefix tn)
+                (with-current-buffer buf
+                  (setq buffer-read-only nil)
+                  (set-buffer-modified-p nil))
+                (kill-buffer buf))))))
+      (when (file-exists-p vault)
+        (delete-directory vault t)))))
+
+(defmacro org-relay-test-with-vault (var file-specs &rest body)
+  "Create temp Org vault from FILE-SPECS, bind dir to VAR, and run BODY."
+  (declare (indent 2) (debug (symbolp form body)))
+  `(org-relay-test--call-with-vault
+    ,file-specs
+    (lambda (,var)
+      (ignore ,var)
+      ,@body)))
+
+(defun org-relay-test--call-with-scenario (spec fn)
+  "Set up vault, backend, and source from SPEC plist and invoke FN."
+  (require 'org-relay-org)
+  (org-relay-test--call-with-vault
+   (plist-get spec :files)
+   (lambda (vault)
+     (let* ((source-name (or (plist-get spec :source-name) 'vikunja))
+            (backend
+             (or (plist-get spec :backend)
+                 (apply #'org-relay-test-fake-backend-create
+                        (append
+                         (when (plist-member spec :remote-items)
+                           (list :items (plist-get spec :remote-items)))
+                         (when (plist-member spec :deleted-ids)
+                           (list :deleted-ids (plist-get spec :deleted-ids)))
+                         (when (plist-member spec :containers)
+                           (list :containers (plist-get spec :containers)))
+                         (when (plist-member spec :pull-kind)
+                           (list :pull-kind (plist-get spec :pull-kind)))
+                         (when (plist-member spec :next-cursor)
+                           (list :next-cursor (plist-get spec :next-cursor)))
+                         (plist-get spec :backend-opts)))))
+            (target (if (plist-member spec :target)
+                        (plist-get spec :target)
+                      (org-relay-test-vault-file vault "inbox.org")))
+            (source
+             (apply #'org-relay-source-create
+                    :name source-name
+                    :backend backend
+                    :target target
+                    (append
+                     (when (plist-member spec :map)
+                       (list :map (plist-get spec :map)))
+                     (when (plist-member spec :owned-fields)
+                       (list :owned-fields (plist-get spec :owned-fields)))
+                     (when (plist-member spec :conflict-policy)
+                       (list :conflict-policy
+                             (plist-get spec :conflict-policy)))
+                     (when (plist-member spec :remote-delete-policy)
+                       (list :remote-delete-policy
+                             (plist-get spec :remote-delete-policy)))
+                     (when (plist-member spec :entry-filter)
+                       (list :entry-filter (plist-get spec :entry-filter)))
+                     (when (plist-member spec :import-filter)
+                       (list :import-filter (plist-get spec :import-filter)))
+                     (when (plist-member spec :default-container)
+                       (list :default-container
+                             (plist-get spec :default-container)))
+                     (plist-get spec :source-opts))))
+            (org-relay-sources (list source))
+            (org-relay-locator (or (plist-get spec :locator)
+                                   (org-relay-locator-files)))
+            (org-relay-save-buffers
+             (if (plist-member spec :save-buffers)
+                 (plist-get spec :save-buffers)
+               :opened-only))
+            (org-relay-conflict-policy
+             (if (plist-member spec :global-conflict-policy)
+                 (plist-get spec :global-conflict-policy)
+               :error))
+            (org-relay-remote-delete-policy
+             (if (plist-member spec :global-remote-delete-policy)
+                 (plist-get spec :global-remote-delete-policy)
+               :unlink)))
+       (when (plist-member spec :initial-cursor)
+         (with-temp-file org-relay-cursor-file
+           (prin1 (list (cons source-name (plist-get spec :initial-cursor)))
+                  (current-buffer))))
+       (funcall fn vault backend source)))))
+
+(defmacro org-relay-test-with-scenario (spec &rest body)
+  "Compose vault, backend, and source from SPEC plist and execute BODY.
+Binds `vault', `backend', and `source' around BODY."
+  (declare (indent 1) (debug t))
+  `(org-relay-test--call-with-scenario
+    (list ,@spec)
+    (lambda (vault backend source)
+      (ignore vault backend source)
+      ,@body)))
+
 (provide 'org-relay-test-helpers)
 
 ;;; org-relay-test-helpers.el ends here

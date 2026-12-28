@@ -1,29 +1,30 @@
 EMACS ?= emacs
-PLZ_DIR ?=
 PACKAGE_LINT_DIR ?=
 SELECTOR ?= t
 
-CORE_SRC = org-relay-backend.el org-relay-model.el
-OPT_SRC  =
+CORE_SRC = org-relay-backend.el org-relay-model.el org-relay-org.el
+OPT_SRC  = org-relay-org-mem.el
 ALL_SRC  = $(CORE_SRC) $(OPT_SRC)
 TEST_SRC = test/org-relay-test-helpers.el \
-           test/org-relay-model-test.el
-
-PLZ_FLAGS = $(if $(PLZ_DIR),-L "$(PLZ_DIR)",)
+           test/org-relay-model-test.el \
+           test/org-relay-org-test.el
 
 .PHONY: test lint check clean
 
 test:
-	$(EMACS) --batch -Q $(PLZ_FLAGS) -L . -L test \
-	  $(foreach f,$(filter-out test/org-relay-test-helpers.el,$(TEST_SRC)),-l $(basename $(notdir $(f)))) \
-	  --eval '(ert-run-tests-batch-and-exit $(SELECTOR))'
+	$(EMACS) --batch -Q -L . -L test \
+	  -l org-relay-model-test \
+	  --eval '(let ((sel $(SELECTOR))) (when (or (not (symbolp sel)) (eq sel t) (ert-test-boundp sel)) (ert-run-tests-batch-and-exit sel)))'
+	$(EMACS) --batch -Q -L . -L test \
+	  $(foreach f,$(filter-out test/org-relay-test-helpers.el test/org-relay-model-test.el,$(TEST_SRC)),-l $(basename $(notdir $(f)))) \
+	  --eval '(let ((sel $(SELECTOR))) (when (or (not (symbolp sel)) (eq sel t) (ert-test-boundp sel)) (ert-run-tests-batch-and-exit sel)))'
 
 lint: clean
 	$(EMACS) --batch -Q -L . \
 	  --eval '(setq byte-compile-error-on-warn t)' \
 	  -f batch-byte-compile $(CORE_SRC)
 	@if [ -n "$(strip $(OPT_SRC) $(TEST_SRC))" ]; then \
-	  $(EMACS) --batch -Q $(PLZ_FLAGS) -L . -L test \
+	  $(EMACS) --batch -Q -L . -L test \
 	    --eval '(setq byte-compile-error-on-warn t)' \
 	    -f batch-byte-compile $(OPT_SRC) $(TEST_SRC); \
 	fi
