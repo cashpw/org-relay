@@ -17,38 +17,35 @@ calendars, and other services through backend plugins such as
 
 Install `org-relay` alongside a backend plugin such as
 [`org-relay-vikunja`](https://github.com/cashpw/org-relay-vikunja), then
-register one or more sources in `org-relay-sources`. The example below maps
-Vikunja tasks into nested Org headings using Org's default alphabetical
-priorities (`A`, `B`, `C`):
+register a source in `org-relay-sources`. The example below maps Vikunja's
+`1`-`5` priorities onto Org's default alphabetical priorities (`A`, `B`, `C`):
 
 ```elisp
 (use-package org-relay
-  :commands (org-relay-sync-all org-relay-sync-source org-relay-dry-run
-             org-relay-sync-item-at-point org-relay-sync-item-at-point-maybe
-             org-relay-push-new-at-point org-relay-delete-at-point
-             org-relay-unlink-at-point)
   :hook (org-trigger . org-relay-sync-item-at-point-maybe)
   :config
   (require 'org-relay-vikunja)
-  (setq org-relay-conflict-policy :error
-        org-relay-remote-delete-policy :unlink
-        org-relay-save-buffers :opened-only
-        org-relay-sources
+  (setq org-relay-sources
         (list
          (org-relay-source-create
           :name 'vikunja
           :backend (org-relay-vikunja-create
                     :url "https://todo.example.com"
                     :token (lambda () (getenv "VIKUNJA_TOKEN")))
-          :target (lambda (item ctx)
-                    (list :file "~/org/vikunja.org"
-                          :outline-path (org-relay-container-path
-                                         (org-relay-item-container-id item) ctx)
-                          :create-missing t))
+          :target "~/org/vikunja.org"
           :default-container "Inbox"
-          :map '(:priority ((5 . ?A) (4 . ?A) (3 . ?B) (2 . ?C) (1 . ?C))
-                 :todo-read (("TODO" . :open) ("DONE" . :done))
-                 :todo-write ((:open . "TODO") (:done . "DONE")))))))
+          :map '(:priority ((5 . ?A) (4 . ?A) (3 . ?B) (2 . ?C) (1 . ?C)))))))
+```
+
+To mirror nested remote projects as nested Org headings instead of a flat file,
+pass a function to `:target` using `org-relay-container-path`:
+
+```elisp
+:target (lambda (item ctx)
+          (list :file "~/org/vikunja.org"
+                :outline-path (org-relay-container-path
+                               (org-relay-item-container-id item) ctx)
+                :create-missing t))
 ```
 
 Start with `M-x org-relay-dry-run` to preview what a sync would import, push,
