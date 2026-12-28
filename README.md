@@ -1,25 +1,13 @@
 # org-relay
 
 `org-relay` syncs Org-mode headings two-way with external task managers,
-calendars, and other services. Keep working in your Org files and Org Agenda
-while a backend plugin such as
-[`org-relay-vikunja`](https://github.com/cashpw/org-relay-vikunja) handles the
-remote service.
-
-## Why use `org-relay`
-
-- Manage external tasks, shared checklists, and calendar items in your Org
-  files and Org Agenda instead of jumping between apps
-- Store sync state in Org properties on each heading, with no separate database
-  to maintain or corrupt
-- Refile synced headings anywhere in your Org files; headings stay linked by
-  `:ID:`, not by file name or line position
-- Mirror nested remote projects or folders as nested Org headings, or route
-  items into any file layout with a small Elisp function
-- Catch conflicting edits with a three-way comparison per field and a read-only
-  dry run before anything changes
-- Decide when sync runs instead of fighting background timers: run full syncs
-  manually, or wire one hook to sync single headings as you change TODO states
+calendars, and other services through backend plugins such as
+[`org-relay-vikunja`](https://github.com/cashpw/org-relay-vikunja). Work on
+external tasks inside your normal Org files and Org Agenda with no separate
+database: sync state lives in Org properties on each heading, headings stay
+linked by `:ID:` when refiled, and nested remote projects can mirror as nested
+Org headings. Three-way field diffing, a read-only dry run, and manual or
+hook-triggered syncs keep local edits safe.
 
 ## Usage
 
