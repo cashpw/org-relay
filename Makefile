@@ -10,6 +10,23 @@ TEST_SRC = test/org-relay-test-helpers.el \
            test/org-relay-org-test.el \
            test/org-relay-test.el
 
+CHECKDOC_EVAL = \
+  (progn \
+    (require (quote checkdoc)) \
+    (dolist (f (quote ($(patsubst %,"%",$(ALL_SRC))))) \
+      (checkdoc-file f)) \
+    (dolist (name (list checkdoc-diagnostic-buffer "*Warnings*")) \
+      (let ((buf (get-buffer name))) \
+        (when buf \
+          (with-current-buffer buf \
+            (when (> (buffer-size) 0) \
+              (princ (buffer-string)) \
+              (kill-emacs 1)))))))
+
+PACKAGE_LINT_EVAL = \
+  (setq package-lint-main-file "org-relay.el" \
+        package-lint-batch-fail-on-warnings t)
+
 .PHONY: test lint check clean
 
 test:
@@ -30,21 +47,10 @@ lint: clean
 	    -f batch-byte-compile $(OPT_SRC) $(TEST_SRC); \
 	fi
 	@rm -f *.elc test/*.elc
-	$(EMACS) --batch -Q \
-	  --eval '(progn \
-	            (require '\''checkdoc) \
-	            (dolist (f '\''($(patsubst %,"%",$(ALL_SRC)))) \
-	              (checkdoc-file f)) \
-	            (dolist (name (list checkdoc-diagnostic-buffer "*Warnings*")) \
-	              (when-let* ((buf (get-buffer name))) \
-	                (with-current-buffer buf \
-	                  (when (> (buffer-size) 0) \
-	                    (princ (buffer-string)) \
-	                    (kill-emacs 1))))))'
+	$(EMACS) --batch -Q --eval '$(CHECKDOC_EVAL)'
 	@if [ -n "$(PACKAGE_LINT_DIR)" ]; then \
 	  $(EMACS) --batch -Q -L "$(PACKAGE_LINT_DIR)" -l package-lint \
-	    --eval '(setq package-lint-main-file "org-relay.el" \
-	                  package-lint-batch-fail-on-warnings t)' \
+	    --eval '$(PACKAGE_LINT_EVAL)' \
 	    -f package-lint-batch-and-exit $(ALL_SRC); \
 	else \
 	  echo "Skipping package-lint (set PACKAGE_LINT_DIR=/path/to/package-lint to run)."; \
