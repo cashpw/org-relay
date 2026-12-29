@@ -64,7 +64,7 @@ Used to suppress hook-triggered re-entrant syncs.")
                   :priority prio)))))
 
 (defun org-relay-org--sanitize-title (title)
-  "Sanitize headline TITLE by stripping carriage returns and newlines."
+  "Sanitize headline TITLE by stripping CR and LF characters."
   (if (stringp title)
       (string-trim (replace-regexp-in-string "[\r\n]+" " " title))
     ""))
@@ -91,7 +91,7 @@ Signals `org-relay-item-error' when any non-reserved property value in
                           :value val))))))))
 
 (defun org-relay-org--sync-conflict-file-p (path)
-  "Return non-nil when PATH looks like a Syncthing conflict file."
+  "Return non-nil when PATH is a Syncthing conflict file path."
   (and (stringp path)
        (not (null (string-match-p "\\.sync-conflict-"
                                   (file-name-nondirectory path))))))
@@ -165,6 +165,33 @@ actually appears in the heading's own property drawer."
               (push (cons k v) props))))
         (nreverse props)))))
 
+(defun org-relay-org--headline-priority-and-title (el)
+  "Return `(PRIORITY . TITLE)' for headline element EL at point.
+Normalize numeric priority cookies across Org 9.6, 9.7, and 9.8+."
+  (let ((prio (org-element-property :priority el))
+        (title (or (when-let* ((rv (org-element-property :raw-value el)))
+                     (substring-no-properties rv))
+                   "")))
+    (cond
+     ;; Org 9.6/9.7 parses single-digit `[#0]'..`[#9]' as ASCII ?0..?9 (48..57),
+     ;; whereas Org 9.8 parses `[#48]'..`[#57]' as 48..57.  Disambiguate from
+     ;; the raw headline line at point.
+     ((and (integerp prio) (<= ?0 prio ?9))
+      (let ((line (buffer-substring-no-properties
+                   (line-beginning-position) (line-end-position))))
+        (when (and (string-search (format "[#%c]" prio) line)
+                   (not (string-search (format "[#%d]" prio) line)))
+          (setq prio (- prio ?0)))))
+     ;; Org 9.6/9.7 leaves numeric cookies unparsed inside `:raw-value' when
+     ;; outside the configured range or multi-digit (`[#10]'..`[#64]').
+     ((and (null prio)
+           (string-match
+            "\\`\\[#\\([0-9]\\|[1-5][0-9]\\|6[0-4]\\)\\]\\(?:[ \t]+\\|\\'\\)"
+            title))
+      (setq prio (string-to-number (match-string 1 title))
+            title (substring title (match-end 0)))))
+    (cons prio title)))
+
 (defun org-relay-org--read-entry-at-point ()
   "Read the Org heading at point into a native `org-relay-entry' struct.
 Reads non-inherited local tags and properties, raw headline priority
@@ -177,12 +204,11 @@ body text strictly after leading drawers and before child headings."
                    (file-truename (expand-file-name f))))
            (outline-path (mapcar #'substring-no-properties
                                  (org-get-outline-path)))
-           (title (or (when-let* ((rv (org-element-property :raw-value el)))
-                        (substring-no-properties rv))
-                      ""))
+           (prio-title (org-relay-org--headline-priority-and-title el))
+           (priority (car prio-title))
+           (title (cdr prio-title))
            (todo (when-let* ((kw (org-element-property :todo-keyword el)))
                    (substring-no-properties kw)))
-           (priority (org-element-property :priority el))
            (tags (mapcar #'substring-no-properties (org-get-tags nil t)))
            (scheduled (when-let* ((ts (org-element-property :scheduled el))
                                   (rv (org-element-property :raw-value ts)))
@@ -253,10 +279,9 @@ the buffer and binds `org-relay--in-sync' to t around all writes."
                (level (org-element-property :level el))
                (old-todo (when-let* ((kw (org-element-property :todo-keyword el)))
                            (substring-no-properties kw)))
-               (old-prio (org-element-property :priority el))
-               (old-title (or (when-let* ((rv (org-element-property :raw-value el)))
-                                (substring-no-properties rv))
-                              ""))
+               (prio-title (org-relay-org--headline-priority-and-title el))
+               (old-prio (car prio-title))
+               (old-title (cdr prio-title))
                (old-tags (mapcar #'substring-no-properties (org-get-tags nil t)))
                (has-todo (plist-member patch :todo))
                (has-prio (plist-member patch :priority))
