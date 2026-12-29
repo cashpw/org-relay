@@ -2,8 +2,9 @@
 
 `org-relay` syncs Org-mode headings two-way with external task managers,
 calendars, and other services through backend plugins such as
-[`org-relay-vikunja`](https://github.com/cashpw/org-relay-vikunja) and
-[`org-relay-ics`](https://github.com/cashpw/org-relay-ics).
+[`org-relay-vikunja`](https://github.com/cashpw/org-relay-vikunja),
+[`org-relay-ics`](https://github.com/cashpw/org-relay-ics), and
+[`org-relay-gcal`](https://github.com/cashpw/org-relay-gcal).
 
 - Work on external tasks and shared checklists inside your normal Org files and
   Org Agenda instead of jumping between apps
@@ -86,6 +87,8 @@ files). If your Org directory holds thousands of files and you already use
   TODO headings with Vikunja tasks and project hierarchies
 - [`org-relay-ics`](https://github.com/cashpw/org-relay-ics) pulls read-only
   RFC 5545 `.ics` calendar feeds and local `.ics` files into Org headings
+- [`org-relay-gcal`](https://github.com/cashpw/org-relay-gcal) syncs Org
+  headings two-way with Google Calendar API v3 using a rolling event window
 
 `org-relay` stays backend-agnostic so other task managers, calendars, issue
 trackers, and read-only feeds can plug in through the same protocol.
