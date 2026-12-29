@@ -1297,9 +1297,10 @@ Signals `user-error' if the heading is unlinked.  Return a report plist."
 CHANGE-PLIST is the plist passed by `org-trigger-hook'.  Returns nil
 immediately when `org-relay--in-sync' is non-nil, not in `org-mode',
 before the first heading, `:type' is not `todo-state-change', the
-heading lacks `:RELAY_REF:', or `org-auto-repeat-maybe' is active on
-the call stack.  Catches errors and emits a warning without aborting
-`org-todo'."
+heading lacks `:RELAY_REF:', the referenced source is unregistered or
+read-only, `:type' is `todo-state-change' on a source that does not own
+`status', or `org-auto-repeat-maybe' is active on the call stack.
+Catches errors and emits a warning without aborting `org-todo'."
   (unless (or org-relay--in-sync
               (and change-plist
                    (not (eq (plist-get change-plist :type) 'todo-state-change)))
@@ -1316,8 +1317,20 @@ the call stack.  Catches errors and emits a warning without aborting
                 (goto-char pos))
               (unless (org-before-first-heading-p)
                 (org-back-to-heading t)
-                (when-let* ((ref (org-entry-get (point) "RELAY_REF" nil)))
-                  (unless (string-blank-p ref)
+                (when-let* ((ref (org-entry-get (point) "RELAY_REF" nil))
+                            (parsed (and (not (string-blank-p ref))
+                                         (org-relay--parse-ref ref)))
+                            (source (cl-find-if
+                                     (lambda (s)
+                                       (eq (org-relay-source-name s) (car parsed)))
+                                     org-relay-sources))
+                            (backend (org-relay-source-backend source)))
+                  (unless (or (org-relay-backend-read-only-p backend)
+                              (and (eq (plist-get change-plist :type)
+                                       'todo-state-change)
+                                   (not (memq 'status
+                                              (org-relay--effective-owned-fields
+                                               source)))))
                     (condition-case err
                         (org-relay-sync-item-at-point)
                       (error

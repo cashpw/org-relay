@@ -855,6 +855,42 @@ Installs a tripwire on broken `org-mem-file-by-id'."
                           mem-file))
            (should (null (funcall (plist-get locator :by-id) "id-missing")))))))))
 
+(ert-deftest org-relay-org-insert-heading-empty-plain-title-preserves-headline ()
+  "Patching a plain heading with empty title emits `* ' and preserves prior heading."
+  (org-relay-test-with-vault vault '(("cal.org" ""))
+    (let* ((file (org-relay-test-vault-file vault "cal.org"))
+           (m1 (org-relay-org--insert-heading
+                file '(:title "" :scheduled "<2026-12-28 Mon 09:00-10:00>"
+                       :properties (("EVENT_KEY" . "ev-1")))))
+           (m2 (org-relay-org--insert-heading
+                file '(:title "Real Event" :scheduled "<2026-12-28 Mon 11:00-12:00>"
+                       :properties (("EVENT_KEY" . "ev-2")))))
+           (m3 (org-relay-org--insert-heading
+                file '(:title "" :scheduled "<2026-12-28 Mon 14:00-15:00>"
+                       :properties (("EVENT_KEY" . "ev-3"))))))
+      (unwind-protect
+          (with-current-buffer (marker-buffer m1)
+            (goto-char m1)
+            (let ((e1 (org-relay-org--read-entry-at-point)))
+              (should (equal (org-relay-entry-title e1) ""))
+              (should (equal (org-relay-entry-scheduled e1)
+                             "<2026-12-28 Mon 09:00-10:00>"))
+              (should (equal (org-relay-entry-prop e1 "EVENT_KEY") "ev-1")))
+            (goto-char m2)
+            (let ((e2 (org-relay-org--read-entry-at-point)))
+              (should (equal (org-relay-entry-title e2) "Real Event"))
+              (should (equal (org-relay-entry-scheduled e2)
+                             "<2026-12-28 Mon 11:00-12:00>"))
+              (should (equal (org-relay-entry-prop e2 "EVENT_KEY") "ev-2")))
+            (goto-char m3)
+            (let ((e3 (org-relay-org--read-entry-at-point)))
+              (should (equal (org-relay-entry-title e3) ""))
+              (should (equal (org-relay-entry-scheduled e3)
+                             "<2026-12-28 Mon 14:00-15:00>"))
+              (should (equal (org-relay-entry-prop e3 "EVENT_KEY") "ev-3"))))
+        (dolist (m (list m1 m2 m3))
+          (when (markerp m) (set-marker m nil)))))))
+
 (ert-deftest org-relay-org-insert-heading-planning-above-sibling-heading ()
   "Inserting a deadlined heading directly above another heading keeps planning local."
   (org-relay-test-with-vault vault

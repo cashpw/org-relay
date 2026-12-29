@@ -1458,6 +1458,61 @@
                     :source-name 'other :clean t
                     :op-counts '(:import 1) :applied-count 1)))))))
 
+(ert-deftest org-relay-trigger-hook-skips-read-only-non-status-and-unknown-sources ()
+  "Trigger hook skips read-only, non-status-owned, and unregistered sources silently."
+  (let* ((ro-item (org-relay-item-create :remote-id "r1" :title "Holiday" :status :open))
+         (cal-item (org-relay-item-create :remote-id "c1" :title "Standup" :status :open))
+         (ro-be (org-relay-test-fake-backend-create :read-only-p t :items (list ro-item)))
+         (cal-be (org-relay-test-fake-backend-create :items (list cal-item)
+                                                    :owned-fields '(title start end body))))
+    (org-relay-test-with-scenario
+        (:files `(("cal.org"
+                   :open t
+                   :content
+                   ,(concat
+                     (org-relay-test-org-heading
+                      :id "id-ro" :todo "TODO" :title "Holiday"
+                      :source-name 'ics :base-item ro-item
+                      :owned-fields '(title start end body))
+                     (org-relay-test-org-heading
+                      :id "id-cal" :todo "TODO" :title "Standup"
+                      :source-name 'gcal :base-item cal-item
+                      :owned-fields '(title start end body))
+                     (org-relay-test-org-heading
+                      :id "id-unk" :todo "TODO" :title "Disabled"
+                      :relay-ref "disabled/99"))))
+         :backend cal-be)
+      (let* ((cal-file (org-relay-test-vault-file vault "cal.org"))
+             (ro-src (org-relay-source-create :name 'ics :backend ro-be :target cal-file))
+             (cal-src (org-relay-source-create :name 'gcal :backend cal-be :target cal-file))
+             (org-relay-sources (list ro-src cal-src))
+             (warnings nil))
+        (cl-letf (((symbol-function 'display-warning)
+                   (lambda (_type msg &rest _) (push msg warnings))))
+          (with-current-buffer (find-buffer-visiting cal-file)
+            ;; 1. Read-only source: skipped with and without change-plist.
+            (org-relay-org--goto-id-in-buffer "id-ro")
+            (should-not (org-relay-sync-item-at-point-maybe
+                         (list :type 'todo-state-change :position (point-marker))))
+            (should-not (org-relay-sync-item-at-point-maybe))
+            (should (org-relay-test-calls-p ro-be :none '(get update)))
+            ;; 2. Writable source not owning `status': skipped on todo-state-change.
+            (org-relay-org--goto-id-in-buffer "id-cal")
+            (should-not (org-relay-sync-item-at-point-maybe
+                         (list :type 'todo-state-change :position (point-marker))))
+            (should (org-relay-test-calls-p cal-be :none '(get update)))
+            ;; Manual single-item sync still works on non-status-owned sources.
+            (let ((rep (org-relay-sync-item-at-point)))
+              (should (org-relay-test-report-p rep :source-name 'gcal :clean t)))
+            (should (org-relay-test-calls-p cal-be
+                      :count 1
+                      :nth '(0 :method get :remote-id "c1")))
+            ;; 3. Unregistered source: skipped silently with zero warnings.
+            (org-relay-org--goto-id-in-buffer "id-unk")
+            (should-not (org-relay-sync-item-at-point-maybe
+                         (list :type 'todo-state-change :position (point-marker))))
+            (should (null warnings))))))))
+
 (ert-deftest org-relay-load-time-purity ()
   "Requiring `org-relay' adds zero hooks, timers, or advice."
   (let* ((root (file-name-directory
