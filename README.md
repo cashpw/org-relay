@@ -2,7 +2,8 @@
 
 `org-relay` syncs Org-mode headings two-way with external task managers,
 calendars, and other services through backend plugins such as
-[`org-relay-vikunja`](https://github.com/cashpw/org-relay-vikunja).
+[`org-relay-vikunja`](https://github.com/cashpw/org-relay-vikunja) and
+[`org-relay-ics`](https://github.com/cashpw/org-relay-ics).
 
 - Work on external tasks and shared checklists inside your normal Org files and
   Org Agenda instead of jumping between apps
@@ -63,7 +64,7 @@ Every `*-at-point` command works in both `org-mode` and `org-agenda-mode`:
 | `org-relay-sync-all` | Sync every source in `org-relay-sources` (`C-u` ignores saved cursors for a full resync) |
 | `org-relay-sync-source` | Sync one named source (`C-u` forces a full resync) |
 | `org-relay-sync-item-at-point` | Sync the linked heading at point (`C-u` overrides conflict policy) |
-| `org-relay-sync-item-at-point-maybe` | Hook-safe wrapper for `org-trigger-hook` that skips repeat recursion and warns instead of aborting when offline |
+| `org-relay-sync-item-at-point-maybe` | Hook-safe wrapper for `org-trigger-hook` that skips repeat recursion and read-only or non-status-owned sources, and warns instead of aborting when offline |
 | `org-relay-push-new-at-point` | Export an unlinked heading to a remote source (`C-u` prompts for a container) |
 | `org-relay-delete-at-point` | Ask for confirmation, delete remotely, and strip sync properties locally |
 | `org-relay-unlink-at-point` | Remove `:RELAY_REF:` and `:RELAY_BASE:` locally without touching the remote item |
@@ -83,6 +84,8 @@ files). If your Org directory holds thousands of files and you already use
 
 - [`org-relay-vikunja`](https://github.com/cashpw/org-relay-vikunja) syncs Org
   TODO headings with Vikunja tasks and project hierarchies
+- [`org-relay-ics`](https://github.com/cashpw/org-relay-ics) pulls read-only
+  RFC 5545 `.ics` calendar feeds and local `.ics` files into Org headings
 
 `org-relay` stays backend-agnostic so other task managers, calendars, issue
 trackers, and read-only feeds can plug in through the same protocol.
