@@ -81,6 +81,39 @@ files). If your Org directory holds thousands of files and you already use
 (setq org-relay-locator (org-relay-locator-org-mem))
 ```
 
+### After-sync hooks
+
+Add functions to `org-relay-after-sync-functions` to run post-processing,
+agenda refreshes, notifications, or version-control commits after a live batch
+sync. Each function receives `REPORTS`, a non-empty list of report plists (one
+per source from `org-relay-sync-all`, or a single-element list from
+`org-relay-sync-source`). The hook runs once after `org-relay` finalizes
+buffers and writes cursors; it skips dry runs, empty `org-relay-sources`, and
+`*-at-point` commands.
+
+Each report includes `:saved-files` (canonical disk paths written by
+`org-relay`, including archive files) alongside `:applied`, `:conflicts`,
+`:errors`, `:warnings`, and `:unsaved-buffers`. Pass a numeric depth to
+`add-hook` to order file edits before UI refreshes or commits, and deduplicate
+`:saved-files` across `REPORTS` when sources share a file:
+
+```elisp
+(defun my/org-relay-refresh-agenda (reports)
+  "Refresh open Org Agenda buffers when any synced source changed."
+  (when (seq-some (lambda (r)
+                    (or (plist-get r :applied) (plist-get r :saved-files)))
+                  reports)
+    (org-agenda-redo-all)))
+
+(add-hook 'org-relay-after-sync-functions #'my/org-relay-refresh-agenda 50)
+```
+
+Call `add-hook` in `:init` or `:config` rather than `use-package :hook`, which
+appends `-hook` to unbound names and emits a wrong autoload for `-functions`
+hooks. In Doom Emacs, quote the symbol and pass a function
+(`(add-hook! 'org-relay-after-sync-functions #'my/fn)`), because `add-hook!`
+appends `-hook` to unquoted names and its body shorthand discards `REPORTS`.
+
 ## Available backends
 
 - [`org-relay-vikunja`](https://github.com/cashpw/org-relay-vikunja) syncs Org

@@ -36,9 +36,24 @@
 (require 'org-relay-backend)
 (require 'org-relay-model)
 
+(defvar org-archive-subtree-save-file-p)
+
 (defvar org-relay--in-sync nil
-  "Non-nil while `org-relay' is writing to an Org buffer.
-Used to suppress hook-triggered re-entrant syncs.")
+  "Non-nil while `org-relay' is writing buffers, saving, or running hooks.
+Used to block re-entrant live syncs and suppress `org-trigger-hook' loops.")
+
+(defun org-relay--canonical-path (path)
+  "Return canonical expanded path for PATH, resolving existing symlinks."
+  (when (and (stringp path) (not (string-empty-p path)))
+    (let ((exp (expand-file-name path)))
+      (cond
+       ((file-exists-p exp)
+        (file-truename exp))
+       ((when-let* ((dir (file-name-directory exp)))
+          (file-exists-p dir))
+        (expand-file-name (file-name-nondirectory exp)
+                          (file-truename (file-name-directory exp))))
+       (t exp)))))
 
 (defconst org-relay-org--planning-ts-re
   (rx (group-n 2
@@ -76,8 +91,11 @@ Used to suppress hook-triggered re-entrant syncs.")
 
 (defun org-relay-org--validate-patch (patch)
   "Validate PATCH before mutating an Org buffer.
-Signals `org-relay-item-error' when any non-reserved property value in
-`:properties' contains a newline or carriage return."
+Signals `org-relay-item-error' when `:priority' is invalid or any
+non-reserved property value in `:properties' contains a newline or
+carriage return."
+  (when-let* ((prio (plist-get patch :priority)))
+    (org-relay-org--format-priority prio))
   (when (plist-member patch :properties)
     (dolist (cell (plist-get patch :properties))
       (let ((key (upcase (car cell)))
@@ -201,7 +219,7 @@ body text strictly after leading drawers and before child headings."
     (org-back-to-heading t)
     (let* ((el (org-element-at-point))
            (file (when-let* ((f (buffer-file-name (buffer-base-buffer))))
-                   (file-truename (expand-file-name f))))
+                   (org-relay--canonical-path f)))
            (outline-path (mapcar #'substring-no-properties
                                  (org-get-outline-path)))
            (prio-title (org-relay-org--headline-priority-and-title el))
@@ -535,65 +553,70 @@ Signals `org-relay-item-error' on nil target, missing `:id', missing
             (org-relay-org--preflight-buffer buf)
             (with-current-buffer buf
               (org-with-wide-buffer
-                (let ((cur-level 0)
-                      (cur-beg (point-min))
-                      (cur-end (point-max)))
-                  (when anchor-id
-                    (unless (org-relay-org--goto-id-in-buffer anchor-id)
-                      (signal 'org-relay-item-error
-                              (list (format "Target `:id' %s not found in %s"
-                                            anchor-id file)
-                                    :reason :target-id-not-found
-                                    :id anchor-id
-                                    :file file)))
-                    (setq cur-level (org-current-level)
-                          cur-beg (line-end-position)
-                          cur-end (save-excursion
-                                    (org-end-of-subtree t t) (point))))
-                  (dolist (seg outline-path)
-                    (let* ((next-level (1+ cur-level))
-                           (found (org-relay-org--find-direct-child
-                                   seg next-level cur-beg cur-end)))
-                      (if found
-                          (save-excursion
-                            (goto-char found)
+                (atomic-change-group
+                  (let ((cur-level 0)
+                        (cur-beg (point-min))
+                        (cur-end (point-max)))
+                    (when anchor-id
+                      (unless (org-relay-org--goto-id-in-buffer anchor-id)
+                        (signal 'org-relay-item-error
+                                (list (format "Target `:id' %s not found in %s"
+                                              anchor-id file)
+                                      :reason :target-id-not-found
+                                      :id anchor-id
+                                      :file file)))
+                      (setq cur-level (org-current-level)
+                            cur-beg (line-end-position)
+                            cur-end (save-excursion
+                                      (org-end-of-subtree t t) (point))))
+                    (dolist (seg outline-path)
+                      (let* ((next-level (1+ cur-level))
+                             (found (org-relay-org--find-direct-child
+                                     seg next-level cur-beg cur-end)))
+                        (if found
+                            (save-excursion
+                              (goto-char found)
+                              (setq cur-level next-level
+                                    cur-beg (line-end-position)
+                                    cur-end (save-excursion
+                                              (org-end-of-subtree t t) (point))))
+                          (unless create-missing
+                            (signal 'org-relay-item-error
+                                    (list (format "Outline path segment `%s' not found in %s"
+                                                  seg file)
+                                          :reason :outline-path-not-found
+                                          :segment seg
+                                          :outline-path outline-path
+                                          :file file)))
+                          ;; Insert missing ancestor at end of current subtree.
+                          (goto-char cur-end)
+                          (unless (or (bobp) (bolp))
+                            (insert "\n"))
+                          (let ((new-pos (point)))
+                            (insert (make-string next-level ?*)
+                                    " "
+                                    (org-relay-org--sanitize-title seg)
+                                    "\n")
                             (setq cur-level next-level
-                                  cur-beg (line-end-position)
-                                  cur-end (save-excursion
-                                            (org-end-of-subtree t t) (point))))
-                        (unless create-missing
-                          (signal 'org-relay-item-error
-                                  (list (format "Outline path segment `%s' not found in %s"
-                                                seg file)
-                                        :reason :outline-path-not-found
-                                        :segment seg
-                                        :outline-path outline-path
-                                        :file file)))
-                        ;; Insert missing ancestor at end of current subtree.
-                        (goto-char cur-end)
-                        (unless (or (bobp) (bolp))
-                          (insert "\n"))
-                        (let ((new-pos (point)))
-                          (insert (make-string next-level ?*)
-                                  " "
-                                  (org-relay-org--sanitize-title seg)
-                                  "\n")
-                          (setq cur-level next-level
-                                cur-beg (save-excursion
-                                          (goto-char new-pos)
-                                          (line-end-position))
-                                cur-end (point))))))
-                  ;; Insert the target leaf heading at end of resolved subtree.
-                  (goto-char cur-end)
-                  (unless (or (bobp) (bolp))
-                    (insert "\n"))
-                  (let ((leaf-pos (point)))
-                    (insert (make-string (1+ cur-level) ?*) " \n")
-                    (goto-char leaf-pos)
-                    (let ((marker (point-marker)))
-                      (org-relay-org--apply-patch-at-point patch)
-                      (setq succeeded t)
-                      marker))))))
+                                  cur-beg (save-excursion
+                                            (goto-char new-pos)
+                                            (line-end-position))
+                                  cur-end (point))))))
+                    ;; Insert the target leaf heading at end of resolved subtree.
+                    (goto-char cur-end)
+                    (unless (or (bobp) (bolp))
+                      (insert "\n"))
+                    (let ((leaf-pos (point)))
+                      (insert (make-string (1+ cur-level) ?*) " \n")
+                      (goto-char leaf-pos)
+                      (let ((marker (point-marker)))
+                        (unwind-protect
+                            (progn
+                              (org-relay-org--apply-patch-at-point patch)
+                              (setq succeeded t)
+                              marker)
+                          (unless succeeded
+                            (set-marker marker nil))))))))))
         (when (and (not succeeded)
                    (not was-open)
                    (buffer-live-p buf)
@@ -618,7 +641,8 @@ Always strips `:RELAY_REF:' and `:RELAY_BASE:' first and degrades
         nil)
        ((eq action :archive)
         (unless (org-relay-entry-archived-p entry)
-          (org-archive-subtree)))
+          (let ((org-archive-subtree-save-file-p nil))
+            (org-archive-subtree))))
        ((eq action :delete)
         (let ((beg (point))
               (end (save-excursion (org-end-of-subtree t t) (point))))
@@ -655,37 +679,65 @@ modified on disk."
                     :file (buffer-file-name buf)))))
   t)
 
-(defun org-relay-org--finish-buffers (touched-buffers pre-existing-buffers save-policy)
-  "Finalize TOUCHED-BUFFERS relative to PRE-EXISTING-BUFFERS under SAVE-POLICY.
-SAVE-POLICY is `:opened-only' (default), `:all', or `:never'.  Return
-the list of live modified buffers left unsaved."
-  (let ((policy (or save-policy :opened-only))
-        (unsaved nil))
-    (dolist (buf (delete-dups (copy-sequence touched-buffers)))
+(defun org-relay-org--finish-buffers
+    (mutated-buffers opened-buffers pre-existing-buffers save-policy)
+  "Finalize MUTATED-BUFFERS and OPENED-BUFFERS under SAVE-POLICY.
+PRE-EXISTING-BUFFERS is the `buffer-list' snapshot taken before sync.
+SAVE-POLICY is `:opened-only' (default), `:all', or `:never'.  Only
+buffers in MUTATED-BUFFERS are saved or reported in
+`:unsaved-buffers' and `:saved-files'; unmodified sync-opened buffers
+in OPENED-BUFFERS are killed.  Binds `org-relay--in-sync' to t around
+all saves and isolates per-buffer `save-buffer' errors.  Return a
+plist `(:unsaved-buffers BUFS :saved-files FILES :save-errors ERRORS)'."
+  (let ((org-relay--in-sync t)
+        (policy (or save-policy :opened-only))
+        (all-bufs (delete-dups (append mutated-buffers
+                                       (copy-sequence opened-buffers))))
+        (unsaved nil)
+        (saved-files nil)
+        (save-errors nil))
+    (dolist (buf all-bufs)
       (when (buffer-live-p buf)
         (let ((was-open (memq buf pre-existing-buffers))
               (dirty (buffer-modified-p buf)))
-          (pcase policy
-            (:opened-only
-             (if was-open
-                 (when dirty (push buf unsaved))
-               (when (and dirty (buffer-file-name buf))
-                 (with-current-buffer buf (save-buffer)))
-               (kill-buffer buf)))
-            (:all
-             (when (and dirty (buffer-file-name buf))
-               (with-current-buffer buf (save-buffer)))
-             (unless was-open
-               (unless (buffer-modified-p buf)
-                 (kill-buffer buf))))
-            (:never
-             (if dirty
-                 (push buf unsaved)
-               (unless was-open
-                 (kill-buffer buf))))
-            (_
-             (when dirty (push buf unsaved)))))))
-    (nreverse unsaved)))
+          (if (not (memq buf mutated-buffers))
+              (when (and (not was-open) (not dirty))
+                (kill-buffer buf))
+            (when (and dirty
+                       (buffer-file-name buf)
+                       (or (eq policy :all)
+                           (and (eq policy :opened-only) (not was-open))))
+              (let ((buf-name (buffer-name buf))
+                    (pre-file (org-relay--canonical-path
+                               (buffer-file-name buf))))
+                (condition-case err
+                    (with-current-buffer buf
+                      (save-buffer))
+                  (error
+                   (push (list :scope :source
+                               :message (format "Failed to save %s: %s"
+                                                (or pre-file buf-name)
+                                                (error-message-string err))
+                               :op nil
+                               :detail (list :reason :save-error
+                                             :file pre-file
+                                             :buffer buf-name))
+                         save-errors)))
+                (when (buffer-live-p buf)
+                  (setq dirty (buffer-modified-p buf))
+                  (unless dirty
+                    (when-let* ((f (or (org-relay--canonical-path
+                                        (buffer-file-name buf))
+                                       pre-file)))
+                      (push f saved-files))))))
+            (when (buffer-live-p buf)
+              (if dirty
+                  (push buf unsaved)
+                (unless was-open
+                  (kill-buffer buf))))))))
+    (list :unsaved-buffers (nreverse unsaved)
+          :saved-files (delete-dups (nreverse saved-files))
+          :save-errors (nreverse save-errors))))
 
 (defun org-relay-org--resolve-point-marker ()
   "Resolve point in `org-mode' or `org-agenda-mode' to a heading marker.

@@ -105,6 +105,26 @@ Created only when a backend returns a non-nil `:next-cursor'."
   :type 'file
   :group 'org-relay)
 
+(defcustom org-relay-after-sync-functions nil
+  "Abnormal hook run once after a live batch sync finishes.
+Each function is called with one argument, REPORTS, a non-empty list
+of report plists (one per source for `org-relay-sync-all', or a
+one-element list for `org-relay-sync-source').  Runs after buffers
+are finalized according to `org-relay-save-buffers' and sync cursors
+are written.
+
+Not run on dry-run syncs, when `org-relay-sources' is empty, or by
+single-item commands (`org-relay-sync-item-at-point',
+`org-relay-sync-item-at-point-maybe', `org-relay-push-new-at-point',
+`org-relay-delete-at-point', `org-relay-unlink-at-point').
+
+Each function runs inside `condition-case-unless-debug'; errors emit
+a warning via `display-warning' without aborting later hooks.  Use
+`add-hook' with an explicit depth to order data post-processing before
+UI refresh, notifications, or version-control commits."
+  :type 'hook
+  :group 'org-relay)
+
 (defconst org-relay-report-buffer-name "*org-relay-report*"
   "Name of the buffer displaying sync reports and dry-run previews.")
 
@@ -164,18 +184,34 @@ Signals `user-error' when no matching source is configured."
               org-relay-sources)
       nil t))))
 
-(defun org-relay--canonical-path (path)
-  "Return canonical expanded path for PATH, resolving existing symlinks."
-  (when (and (stringp path) (not (string-empty-p path)))
-    (let ((exp (expand-file-name path)))
-      (cond
-       ((file-exists-p exp)
-        (file-truename exp))
-       ((when-let* ((dir (file-name-directory exp)))
-          (file-exists-p dir))
-        (expand-file-name (file-name-nondirectory exp)
-                          (file-truename (file-name-directory exp))))
-       (t exp)))))
+(defun org-relay--guard-reentrant-sync ()
+  "Signal `org-relay-source-error' if a live sync is already active."
+  (when org-relay--in-sync
+    (signal 'org-relay-source-error
+            (list "Cannot start a live sync while another sync or hook is running"
+                  :reason :reentrant-sync))))
+
+(defun org-relay--run-after-sync-hooks (reports)
+  "Run `org-relay-after-sync-functions' with REPORTS under error isolation.
+Does nothing when REPORTS is nil.  Binds `org-relay--in-sync' to t so
+hooks cannot re-enter live syncs or trigger `org-trigger-hook' writes."
+  (when reports
+    (let ((org-relay--in-sync t))
+      (run-hook-wrapped
+       'org-relay-after-sync-functions
+       (lambda (fn rs)
+         (condition-case-unless-debug err
+             (progn
+               (funcall fn rs)
+               nil)
+           (error
+            (display-warning
+             'org-relay
+             (format "Error in `org-relay-after-sync-functions' (%S): %s"
+                     fn (error-message-string err))
+             :warning)
+            nil)))
+       reports))))
 
 (defun org-relay--error-record (scope err &optional op)
   "Convert signaled condition ERR into a report error plist for SCOPE and OP."
@@ -592,7 +628,8 @@ non-nil, appends server-mutated non-lossy owned fields to PULL-FIELDS.
 Applies EXTRA-ORG-PATCH when precomputed, writes `:RELAY_REF:' when
 WRITE-REF is non-nil, re-reads and re-runs `:entry->item' on the
 patched heading, and writes dual-hash `:RELAY_BASE:' preserving any
-unpulled read-only fields from PRIOR-BASELINE."
+unpulled read-only fields from PRIOR-BASELINE.  Return the post-write
+`org-relay-entry'."
   (let* ((backend (org-relay-source-backend source))
          (owned (org-relay--effective-owned-fields source))
          (supported (org-relay-backend-supported-statuses backend))
@@ -644,34 +681,70 @@ unpulled read-only fields from PRIOR-BASELINE."
            (new-base-str (org-relay--format-baseline new-base))
            (old-base-str (org-relay-entry-prop patched-entry "RELAY_BASE")))
       (when (or write-ref (not (equal new-base-str old-base-str)))
-        (org-relay-org--write-sync-props write-ref new-base-str)))))
+        (org-relay-org--write-sync-props write-ref new-base-str)
+        (let ((props (cl-remove "RELAY_BASE"
+                                (org-relay-entry-properties patched-entry)
+                                :key #'car
+                                :test #'string-equal-ignore-case)))
+          (setf (org-relay-entry-properties patched-entry)
+                (append props (list (cons "RELAY_BASE" new-base-str))))))
+      patched-entry)))
 
-(defun org-relay--record-touched (buf touched-box)
-  "Record live buffer BUF in mutable cons cell TOUCHED-BOX."
-  (when (and buf (buffer-live-p buf) (not (memq buf (car touched-box))))
-    (push buf (car touched-box)))
+(defun org-relay--record-opened (buf tracker)
+  "Record live buffer BUF as opened in TRACKER `(OPENED . MUTATED)'."
+  (when (and buf (buffer-live-p buf) (not (memq buf (car tracker))))
+    (push buf (car tracker)))
   buf)
 
-(defun org-relay--open-entry-buffer (file touched-box)
-  "Open or reuse Org buffer visiting FILE and record it in TOUCHED-BOX.
+(defun org-relay--record-mutated (buf tracker)
+  "Record live buffer BUF as mutated in TRACKER `(OPENED . MUTATED)'."
+  (when (and buf (buffer-live-p buf) (not (memq buf (cdr tracker))))
+    (push buf (cdr tracker)))
+  buf)
+
+(defmacro org-relay--track-buffer-mutation (buf tracker &rest body)
+  "Execute BODY and record BUF in TRACKER if its modified tick changed.
+Tracks `buffer-chars-modified-tick' across BODY even on non-local exits."
+  (declare (indent 2))
+  (let ((buf-sym (make-symbol "buf"))
+        (tracker-sym (make-symbol "tracker"))
+        (tick-sym (make-symbol "tick")))
+    `(let* ((,buf-sym ,buf)
+            (,tracker-sym ,tracker)
+            (,tick-sym (and (buffer-live-p ,buf-sym)
+                            (buffer-chars-modified-tick ,buf-sym))))
+       (unwind-protect
+           (progn ,@body)
+         (when (and (buffer-live-p ,buf-sym)
+                    (not (eql (buffer-chars-modified-tick ,buf-sym) ,tick-sym)))
+           (org-relay--record-mutated ,buf-sym ,tracker-sym))))))
+
+(defun org-relay--finish-tracked-buffers (tracker pre-existing)
+  "Finalize buffers in TRACKER against PRE-EXISTING under `inhibit-quit'."
+  (let ((inhibit-quit t))
+    (org-relay-org--finish-buffers
+     (cdr tracker) (car tracker) pre-existing org-relay-save-buffers)))
+
+(defun org-relay--open-entry-buffer (file tracker)
+  "Open or reuse Org buffer visiting FILE and record it in TRACKER.
 Checks `find-buffer-visiting' first so externally modified open files
 reach `org-relay-org--preflight-buffer' without prompting to reread."
   (let ((buf (or (find-buffer-visiting file)
                  (org-relay-org--open-target-file file))))
-    (org-relay--record-touched buf touched-box)))
+    (org-relay--record-opened buf tracker)))
 
 (defun org-relay--locate-entry-for-edit
-    (entry entry-hits export-markers touched-box)
+    (entry entry-hits export-markers tracker)
   "Locate ENTRY for Stage 5 editing and return `(BUFFER . POS)'.
 Uses EXPORT-MARKERS first, then ENTRY's `:file' with `:ID:' or hit
-`:pos' from ENTRY-HITS.  Records opened buffers in TOUCHED-BOX."
+`:pos' from ENTRY-HITS.  Records opened buffers in TRACKER."
   (if-let* ((m (and export-markers (gethash entry export-markers))))
       (let ((buf (marker-buffer m)))
         (unless (and buf (buffer-live-p buf))
           (signal 'org-relay-item-error
                   (list "Anchored export marker buffer is no longer live"
                         :reason :heading-not-found)))
-        (org-relay--record-touched buf touched-box)
+        (org-relay--record-opened buf tracker)
         (cons buf (marker-position m)))
     (let* ((hit (and entry-hits (gethash entry entry-hits)))
            (file (or (org-relay-entry-file entry) (plist-get hit :file))))
@@ -679,7 +752,7 @@ Uses EXPORT-MARKERS first, then ENTRY's `:file' with `:ID:' or hit
         (signal 'org-relay-item-error
                 (list "Cannot locate heading: missing file path"
                       :reason :heading-not-found)))
-      (let ((buf (org-relay--open-entry-buffer file touched-box))
+      (let ((buf (org-relay--open-entry-buffer file tracker))
             (id (org-relay-entry-prop entry "ID"))
             (pos (plist-get hit :pos)))
         (with-current-buffer buf
@@ -723,24 +796,34 @@ Uses EXPORT-MARKERS first, then ENTRY's `:file' with `:ID:' or hit
                         (or push-fields '(revision)))
      :warnings (org-relay-op-warnings op))))
 
-(defun org-relay--apply-remote-delete-tracking (buf pos entry source ctx touched-box)
+(defun org-relay--apply-remote-delete-tracking (buf pos entry source ctx tracker)
   "Apply `:remote-delete-policy' at BUF POS for ENTRY under SOURCE and CTX.
-Records any archive buffers opened during execution into TOUCHED-BOX."
-  (let ((before (copy-sequence (buffer-list))))
-    (org-relay--at-heading buf pos
-      (org-relay-org--apply-remote-delete
-       (org-relay--effective-remote-delete-policy source)
-       entry ctx))
-    (dolist (b (buffer-list))
-      (when (and (not (memq b before))
-                 (buffer-live-p b)
-                 (buffer-file-name b))
-        (org-relay--record-touched b touched-box)))))
+Snapshots `(BUFFER . TICK)' across `buffer-list' so newly opened and
+pre-existing modified buffers (including `*_archive' files) are
+recorded in TRACKER."
+  (let ((before-ticks
+         (mapcar (lambda (b) (cons b (buffer-chars-modified-tick b)))
+                 (buffer-list))))
+    (unwind-protect
+        (org-relay--at-heading buf pos
+          (org-relay-org--apply-remote-delete
+           (org-relay--effective-remote-delete-policy source)
+           entry ctx))
+      (dolist (b (buffer-list))
+        (when (or (eq b buf) (buffer-file-name b))
+          (let ((prior (assq b before-ticks)))
+            (cond
+             ((null prior)
+              (org-relay--record-opened b tracker)
+              (when (buffer-modified-p b)
+                (org-relay--record-mutated b tracker)))
+             ((not (eql (buffer-chars-modified-tick b) (cdr prior)))
+              (org-relay--record-mutated b tracker)))))))))
 
-(defun org-relay--execute-update-at (op buf pos ctx touched-box retry-remaining)
+(defun org-relay--execute-update-at (op buf pos ctx tracker retry-remaining)
   "Execute `:update' OP at BUF POS under CTX with RETRY-REMAINING 412 retries.
-TOUCHED-BOX tracks buffers touched by remote-delete archive actions.
-Return `(:applied OP)', `(:conflict CONFLICT-OP)', or `(:noop OP)'."
+TRACKER records opened and mutated buffers.  Return `(:applied OP)',
+`(:conflict CONFLICT-OP)', or `(:noop OP)'."
   (let* ((source (plist-get ctx :source))
          (backend (org-relay-source-backend source))
          (entry (org-relay-op-entry op))
@@ -754,11 +837,12 @@ Return `(:applied OP)', `(:conflict CONFLICT-OP)', or `(:noop OP)'."
     (org-relay-org--preflight-buffer buf)
     (if (null push-fields)
         (progn
-          (org-relay--at-heading buf pos
-            (org-relay--reconcile-post-write
-             source ctx entry nil remote-item pull-fields
-             (org-relay-op-org-patch op) nil
-             (unless (eq prior-base :malformed) prior-base)))
+          (org-relay--track-buffer-mutation buf tracker
+            (org-relay--at-heading buf pos
+              (org-relay--reconcile-post-write
+               source ctx entry nil remote-item pull-fields
+               (org-relay-op-org-patch op) nil
+               (unless (eq prior-base :malformed) prior-base))))
           (list :applied op))
       (let* ((sent-item (org-relay--overlay-item
                          local-item remote-item push-fields ctx))
@@ -766,12 +850,15 @@ Return `(:applied OP)', `(:conflict CONFLICT-OP)', or `(:noop OP)'."
                    backend sent-item remote-item push-fields)))
         (cond
          ((org-relay-item-p res)
-          (org-relay--at-heading buf pos
-            (org-relay--reconcile-post-write
-             source ctx entry sent-item res pull-fields
-             nil nil
-             (unless (eq prior-base :malformed) prior-base)))
-          (list :applied op))
+          (org-relay--track-buffer-mutation buf tracker
+            (org-relay--at-heading buf pos
+              (org-relay--reconcile-post-write
+               source ctx entry sent-item res pull-fields
+               nil nil
+               (unless (eq prior-base :malformed) prior-base))))
+          (let ((applied-op (org-relay-op-copy op)))
+            (setf (org-relay-op-remote-item applied-op) res)
+            (list :applied applied-op)))
          ((eq res :not-found)
           (list :conflict (org-relay--make-mid-flight-conflict op :not-found)))
          ((eq res :conflict)
@@ -796,7 +883,7 @@ Return `(:applied OP)', `(:conflict CONFLICT-OP)', or `(:noop OP)'."
                                    cur-local cur-base owned supported)))
                         (progn
                           (org-relay--apply-remote-delete-tracking
-                           buf pos cur-entry source ctx touched-box)
+                           buf pos cur-entry source ctx tracker)
                           (list :applied
                                 (org-relay-op-create
                                  :kind :remote-deleted
@@ -811,7 +898,7 @@ Return `(:applied OP)', `(:conflict CONFLICT-OP)', or `(:noop OP)'."
                   (pcase (and next-op (org-relay-op-kind next-op))
                     (:update
                      (org-relay--execute-update-at
-                      next-op buf pos ctx touched-box (1- retry-remaining)))
+                      next-op buf pos ctx tracker (1- retry-remaining)))
                     (:conflict
                      (list :conflict next-op))
                     (:noop
@@ -827,15 +914,18 @@ Return `(:applied OP)', `(:conflict CONFLICT-OP)', or `(:noop OP)'."
                         :remote-id remote-id))))))))
 
 (defun org-relay--execute-export-at
-    (entry local-item buf pos ctx &optional explicit-container
-           allow-prompt force-prompt)
-  "Export unlinked heading ENTRY / LOCAL-ITEM at BUF POS under CTX.
-EXPLICIT-CONTAINER, ALLOW-PROMPT, and FORCE-PROMPT control container
-selection.  Return the saved `org-relay-item'."
+    (op buf pos ctx tracker
+        &optional explicit-container allow-prompt force-prompt)
+  "Export unlinked `:export' OP at BUF POS under CTX.
+TRACKER records mutated buffers.  EXPLICIT-CONTAINER, ALLOW-PROMPT,
+and FORCE-PROMPT control container selection.  Return a copy of OP
+populated with post-write `entry' and `remote-item'."
   (let* ((source (plist-get ctx :source))
          (source-name (org-relay-source-name source))
          (backend (org-relay-source-backend source))
-         (owned (org-relay--effective-owned-fields source)))
+         (owned (org-relay--effective-owned-fields source))
+         (entry (org-relay-op-entry op))
+         (local-item (org-relay-op-local-item op)))
     (org-relay--ensure-writable source)
     (org-relay-org--preflight-buffer buf)
     (let* ((cid (org-relay--select-container-for-export
@@ -853,15 +943,20 @@ selection.  Return the saved `org-relay-item'."
         (signal 'org-relay-item-error
                 (list "Backend `create' returned item without valid `remote-id'"
                       :reason :invalid-create-result)))
-      (let ((ref (org-relay--format-ref
-                  source-name (org-relay-item-remote-id saved-item))))
-        (org-relay--at-heading buf pos
-          (org-relay--reconcile-post-write
-           source ctx entry sent-item saved-item nil nil ref nil)))
-      saved-item)))
+      (let* ((ref (org-relay--format-ref
+                   source-name (org-relay-item-remote-id saved-item)))
+             (patched-entry
+              (org-relay--track-buffer-mutation buf tracker
+                (org-relay--at-heading buf pos
+                  (org-relay--reconcile-post-write
+                   source ctx entry sent-item saved-item nil nil ref nil))))
+             (applied-op (org-relay-op-copy op)))
+        (setf (org-relay-op-entry applied-op) patched-entry
+              (org-relay-op-remote-item applied-op) saved-item)
+        applied-op))))
 
-(defun org-relay--execute-import (op ctx locator touched-box)
-  "Execute `:import' OP under CTX using LOCATOR, tracking buffers in TOUCHED-BOX."
+(defun org-relay--execute-import (op ctx locator tracker)
+  "Execute `:import' OP under CTX using LOCATOR, tracking buffers in TRACKER."
   (let* ((source (plist-get ctx :source))
          (source-name (org-relay-source-name source))
          (owned (org-relay--effective-owned-fields source))
@@ -878,54 +973,57 @@ selection.  Return the saved `org-relay-item'."
            (buf (marker-buffer marker)))
       (unwind-protect
           (progn
-            (org-relay--record-touched buf touched-box)
-            (let ((ref (org-relay--format-ref
-                        source-name (org-relay-item-remote-id remote-item))))
-              (org-relay--at-heading buf marker
-                (org-relay--reconcile-post-write
-                 source ctx nil nil remote-item nil nil ref nil)))
-            (list :applied op))
+            (org-relay--record-opened buf tracker)
+            (org-relay--record-mutated buf tracker)
+            (let* ((ref (org-relay--format-ref
+                         source-name (org-relay-item-remote-id remote-item)))
+                   (patched-entry
+                    (org-relay--at-heading buf marker
+                      (org-relay--reconcile-post-write
+                       source ctx nil nil remote-item nil nil ref nil)))
+                   (applied-op (org-relay-op-copy op)))
+              (setf (org-relay-op-entry applied-op) patched-entry)
+              (list :applied applied-op)))
         (when (markerp marker)
           (set-marker marker nil))))))
 
 (defun org-relay--execute-op
-    (op ctx locator entry-hits export-markers touched-box)
+    (op ctx locator entry-hits export-markers tracker)
   "Execute a single planned `org-relay-op' OP under CTX.
-LOCATOR, ENTRY-HITS, EXPORT-MARKERS, and TOUCHED-BOX provide heading
+LOCATOR, ENTRY-HITS, EXPORT-MARKERS, and TRACKER provide heading
 location and buffer lifecycle tracking.  Return nil for non-actionable
 ops, or a status plist `(:applied OP)' / `(:conflict OP)' / `(:noop OP)'."
   (pcase (org-relay-op-kind op)
     (:update
      (let* ((loc (org-relay--locate-entry-for-edit
-                  (org-relay-op-entry op) entry-hits export-markers touched-box)))
+                  (org-relay-op-entry op) entry-hits export-markers tracker)))
        (org-relay--execute-update-at
-        op (car loc) (cdr loc) ctx touched-box 1)))
+        op (car loc) (cdr loc) ctx tracker 1)))
     (:export
-     (let* ((entry (org-relay-op-entry op))
-            (loc (org-relay--locate-entry-for-edit
-                  entry entry-hits export-markers touched-box)))
-       (org-relay--execute-export-at
-        entry (org-relay-op-local-item op) (car loc) (cdr loc) ctx)
-       (list :applied op)))
+     (let ((loc (org-relay--locate-entry-for-edit
+                 (org-relay-op-entry op) entry-hits export-markers tracker)))
+       (list :applied
+             (org-relay--execute-export-at
+              op (car loc) (cdr loc) ctx tracker))))
     (:import
-     (org-relay--execute-import op ctx locator touched-box))
+     (org-relay--execute-import op ctx locator tracker))
     (:remote-deleted
      (let* ((entry (org-relay-op-entry op))
             (loc (org-relay--locate-entry-for-edit
-                  entry entry-hits export-markers touched-box))
+                  entry entry-hits export-markers tracker))
             (buf (car loc))
             (pos (cdr loc)))
        (org-relay-org--preflight-buffer buf)
        (org-relay--apply-remote-delete-tracking
-        buf pos entry (plist-get ctx :source) ctx touched-box)
+        buf pos entry (plist-get ctx :source) ctx tracker)
        (list :applied op)))
     (_ nil)))
 
 ;;; Section 5: Batch orchestrator and report buffer UI
 
-(defun org-relay--anchor-export-markers (ops entry-hits touched-box)
+(defun org-relay--anchor-export-markers (ops entry-hits tracker)
   "Anchor unlinked `:export' locator `:pos' hits in OPS as live markers.
-ENTRY-HITS maps entries to locator hits; TOUCHED-BOX records buffers
+ENTRY-HITS maps entries to locator hits; TRACKER records buffers
 opened for anchoring.  Return a hash table mapping entry (`eq') to marker."
   (let ((markers (make-hash-table :test #'eq)))
     (dolist (op ops)
@@ -938,7 +1036,7 @@ opened for anchoring.  Return a hash table mapping entry (`eq') to marker."
           (when (and (or (null id) (string-blank-p id))
                      (stringp file)
                      (integerp pos))
-            (let ((buf (org-relay--open-entry-buffer file touched-box)))
+            (let ((buf (org-relay--open-entry-buffer file tracker)))
               (with-current-buffer buf
                 (save-excursion
                   (org-with-wide-buffer
@@ -954,6 +1052,8 @@ opened for anchoring.  Return a hash table mapping entry (`eq') to marker."
 When DRY-RUN is non-nil, stops after planning without mutating remote
 records, Org buffers, or cursors.  When FULL is non-nil, bypasses any
 saved sync cursor."
+  (unless dry-run
+    (org-relay--guard-reentrant-sync))
   (let* ((source-name (org-relay-source-name source))
          (backend (org-relay-source-backend source))
          (locator org-relay-locator)
@@ -963,7 +1063,7 @@ saved sync cursor."
          (conflicts nil)
          (errors nil)
          (warnings nil)
-         (unsaved-buffers nil)
+         (fin nil)
          (current-op nil)
          (next-cursor nil)
          (completed-normally nil))
@@ -1000,13 +1100,14 @@ saved sync cursor."
                          ops source ctx locator scanned-files)))
           (if dry-run
               (setq completed-normally t)
-            (let ((touched-box (list nil))
+            (let ((org-relay--in-sync t)
+                  (tracker (cons nil nil))
                   (export-markers nil))
               (unwind-protect
                   (progn
                     (setq export-markers
                           (org-relay--anchor-export-markers
-                           ops entry-hits touched-box))
+                           ops entry-hits tracker))
                     (dolist (op ops)
                       (when (memq (org-relay-op-kind op)
                                   '(:update :export :import :remote-deleted))
@@ -1014,11 +1115,11 @@ saved sync cursor."
                         (condition-case item-err
                             (pcase (org-relay--execute-op
                                     op ctx locator entry-hits
-                                    export-markers touched-box)
-                              (`(,(and kind (or :applied :conflict)) ,res-op)
-                               (if (eq kind :applied)
-                                   (push res-op applied)
-                                 (push res-op conflicts))
+                                    export-markers tracker)
+                              (`(,(and kind (or :applied :conflict :noop)) ,res-op)
+                               (pcase kind
+                                 (:applied (push res-op applied))
+                                 (:conflict (push res-op conflicts)))
                                (dolist (w (org-relay-op-warnings res-op))
                                  (unless (member w warnings)
                                    (setq warnings
@@ -1032,16 +1133,13 @@ saved sync cursor."
                   (maphash (lambda (_k m)
                              (when (markerp m) (set-marker m nil)))
                            export-markers))
-                (let ((inhibit-quit t))
-                  (setq unsaved-buffers
-                        (org-relay-org--finish-buffers
-                         (car touched-box) pre-existing
-                         org-relay-save-buffers)))))))
+                (setq fin (org-relay--finish-tracked-buffers
+                           tracker pre-existing))))))
       (org-relay-source-error
        (push (org-relay--error-record :source err current-op) errors)))
     (setq applied (nreverse applied)
           conflicts (nreverse conflicts)
-          errors (nreverse errors))
+          errors (append (nreverse errors) (plist-get fin :save-errors)))
     (when (and (not dry-run)
                completed-normally
                (null errors)
@@ -1054,7 +1152,8 @@ saved sync cursor."
           :conflicts conflicts
           :errors errors
           :warnings warnings
-          :unsaved-buffers unsaved-buffers)))
+          :unsaved-buffers (plist-get fin :unsaved-buffers)
+          :saved-files (plist-get fin :saved-files))))
 
 (define-derived-mode org-relay-report-mode special-mode "Org-Relay-Report"
   "Major mode for viewing `org-relay' sync reports and dry-run previews."
@@ -1155,29 +1254,40 @@ Marks headers as dry-run when DRY-RUN is non-nil and calls
 (defun org-relay-sync-all (&optional dry-run full)
   "Sync every configured source in `org-relay-sources'.
 When DRY-RUN is non-nil, plan without writing.  When FULL (or prefix
-argument) is non-nil, ignore saved cursors for a full resync.  Return
-the list of report plists."
+argument) is non-nil, ignore saved cursors for a full resync.  Runs
+`org-relay-after-sync-functions' once after live syncs when
+`org-relay-sources' is non-empty.  Return the list of report plists."
   (interactive (list nil current-prefix-arg))
+  (unless dry-run
+    (org-relay--guard-reentrant-sync))
   (let ((reports (mapcar (lambda (src)
                            (org-relay--run-source src dry-run full))
                          org-relay-sources)))
     (when (called-interactively-p 'any)
       (org-relay--render-report reports dry-run t))
+    (unless dry-run
+      (org-relay--run-after-sync-hooks reports))
     reports))
 
 ;;;###autoload
 (defun org-relay-sync-source (source-name &optional dry-run full)
   "Sync the single configured source named SOURCE-NAME.
 When DRY-RUN is non-nil, plan without writing.  When FULL (or prefix
-argument) is non-nil, ignore any saved cursor.  Return a report plist."
+argument) is non-nil, ignore any saved cursor.  Runs
+`org-relay-after-sync-functions' once after live syncs with a
+one-element list containing the report.  Return a report plist."
   (interactive
    (list (org-relay--read-source-name "Sync source: ")
          nil
          current-prefix-arg))
+  (unless dry-run
+    (org-relay--guard-reentrant-sync))
   (let* ((source (org-relay--find-source source-name))
          (report (org-relay--run-source source dry-run full)))
     (when (called-interactively-p 'any)
       (org-relay--render-report (list report) dry-run t))
+    (unless dry-run
+      (org-relay--run-after-sync-hooks (list report)))
     report))
 
 ;;;###autoload
@@ -1241,8 +1351,8 @@ Signals `user-error' if the heading is unlinked.  Return a report plist."
              (conflicts nil)
              (errors nil)
              (warnings (copy-sequence (and op (org-relay-op-warnings op))))
-             (touched-box (list (list buf)))
-             (unsaved-buffers nil))
+             (tracker (cons nil nil))
+             (fin nil))
           (unwind-protect
               (when op
                 (pcase (org-relay-op-kind op)
@@ -1251,9 +1361,15 @@ Signals `user-error' if the heading is unlinked.  Return a report plist."
                   (:update
                    (condition-case item-err
                        (pcase (org-relay--execute-update-at
-                               op buf pos ctx touched-box 1)
-                         (`(:applied ,done-op) (push done-op applied))
-                         (`(:conflict ,conf-op) (push conf-op conflicts)))
+                               op buf pos ctx tracker 1)
+                         (`(,(and kind (or :applied :conflict :noop)) ,res-op)
+                          (pcase kind
+                            (:applied (push res-op applied))
+                            (:conflict (push res-op conflicts)))
+                          (dolist (w (org-relay-op-warnings res-op))
+                            (unless (member w warnings)
+                              (setq warnings
+                                    (append warnings (list w)))))))
                      (org-relay-item-error
                       (push (org-relay--error-record :item item-err op)
                             errors))))
@@ -1262,24 +1378,22 @@ Signals `user-error' if the heading is unlinked.  Return a report plist."
                        (progn
                          (org-relay-org--preflight-buffer buf)
                          (org-relay--apply-remote-delete-tracking
-                          buf pos entry source ctx touched-box)
+                          buf pos entry source ctx tracker)
                          (push op applied))
                      (org-relay-item-error
                       (push (org-relay--error-record :item item-err op)
                             errors))))
                   (_ nil)))
-            (let ((inhibit-quit t))
-              (setq unsaved-buffers
-                    (org-relay-org--finish-buffers
-                     (car touched-box) pre-existing
-                     org-relay-save-buffers))))
+            (setq fin (org-relay--finish-tracked-buffers
+                       tracker pre-existing)))
           (list :source-name source-name
                 :ops ops
                 :applied (nreverse applied)
                 :conflicts (nreverse conflicts)
-                :errors (nreverse errors)
+                :errors (append (nreverse errors) (plist-get fin :save-errors))
                 :warnings warnings
-                :unsaved-buffers unsaved-buffers))
+                :unsaved-buffers (plist-get fin :unsaved-buffers)
+                :saved-files (plist-get fin :saved-files)))
       (set-marker marker nil))))
 
 (defun org-relay--in-auto-repeat-p ()
@@ -1332,7 +1446,16 @@ Catches errors and emits a warning without aborting `org-todo'."
                                               (org-relay--effective-owned-fields
                                                source)))))
                     (condition-case err
-                        (org-relay-sync-item-at-point)
+                        (let ((report (org-relay-sync-item-at-point)))
+                          (dolist (e (plist-get report :errors))
+                            (when (eq (plist-get (plist-get e :detail) :reason)
+                                      :save-error)
+                              (display-warning
+                               'org-relay
+                               (format "Single-item sync save error: %s"
+                                       (plist-get e :message))
+                               :warning)))
+                          report)
                       (error
                        (display-warning
                         'org-relay
@@ -1382,33 +1505,28 @@ backends before modifying Org.  Return a report plist."
                    (entry->item (or (org-relay-source-entry->item source)
                                     #'org-relay-default-entry->item))
                    (local-item (funcall entry->item entry ctx))
-                   (touched-buffers (list buf))
-                   (unsaved-buffers nil)
-                   (saved-item nil)
-                   (op nil))
+                   (tracker (cons nil nil))
+                   (fin nil)
+                   (planned-op (org-relay-op-create
+                                :kind :export
+                                :entry entry
+                                :local-item local-item))
+                   (applied-op nil))
               (unwind-protect
-                  (progn
-                    (setq saved-item
-                          (org-relay--execute-export-at
-                           entry local-item buf pos ctx
-                           container-id t force-prompt))
-                    (setq op (org-relay-op-create
-                              :kind :export
-                              :entry entry
-                              :local-item local-item
-                              :remote-item saved-item)))
-                (let ((inhibit-quit t))
-                  (setq unsaved-buffers
-                        (org-relay-org--finish-buffers
-                         touched-buffers pre-existing
-                         org-relay-save-buffers))))
+                  (setq applied-op
+                        (org-relay--execute-export-at
+                         planned-op buf pos ctx tracker
+                         container-id t force-prompt))
+                (setq fin (org-relay--finish-tracked-buffers
+                           tracker pre-existing)))
               (list :source-name source-name
-                    :ops (list op)
-                    :applied (list op)
+                    :ops (list planned-op)
+                    :applied (list applied-op)
                     :conflicts nil
-                    :errors nil
+                    :errors (plist-get fin :save-errors)
                     :warnings nil
-                    :unsaved-buffers unsaved-buffers))))
+                    :unsaved-buffers (plist-get fin :unsaved-buffers)
+                    :saved-files (plist-get fin :saved-files)))))
       (set-marker marker nil))))
 
 ;;;###autoload
@@ -1437,10 +1555,16 @@ and `:RELAY_BASE:' only after `:ok'.  Return `:ok', or nil if canceled."
                          remote-id source-name))
             (org-relay-org--preflight-buffer buf)
             (when (eq (org-relay-backend-delete backend remote-id) :ok)
-              (org-relay--at-heading buf pos
-                (org-relay-org--strip-sync-props))
-              (org-relay-org--finish-buffers
-               (list buf) pre-existing org-relay-save-buffers)
+              (let ((tracker (cons nil nil)))
+                (unwind-protect
+                    (org-relay--track-buffer-mutation buf tracker
+                      (org-relay--at-heading buf pos
+                        (org-relay-org--strip-sync-props)))
+                  (dolist (se (plist-get (org-relay--finish-tracked-buffers
+                                          tracker pre-existing)
+                                         :save-errors))
+                    (display-warning
+                     'org-relay (plist-get se :message) :warning))))
               :ok)))
       (set-marker marker nil))))
 

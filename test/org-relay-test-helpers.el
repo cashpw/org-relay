@@ -221,7 +221,7 @@ Supports `:omitted' vs explicit nil on every patch slot.")
 (defconst org-relay-test--report-extractors
   (append
    (mapcar (lambda (k) (cons k (lambda (r) (plist-get r k))))
-           '(:source-name :errors :warnings :unsaved-buffers))
+           '(:source-name :errors :warnings :unsaved-buffers :saved-files))
    (list (cons :clean         (lambda (r)
                                 (and (null (plist-get r :errors))
                                      (null (plist-get r :conflicts))
@@ -619,6 +619,7 @@ ITEMS may be a hash table or list of `org-relay-item' structs."
 (defvar org-relay-remote-delete-policy)
 (defvar org-relay-save-buffers)
 (defvar org-relay-cursor-file)
+(defvar org-relay-after-sync-functions)
 
 (defun org-relay-test--format-priority-cookie (prio)
   "Format integer priority PRIO as \"[#2]\" or \"[#A]\"."
@@ -928,7 +929,8 @@ TARGET is `:point' or `(list FILE-OR-BUF :id ID | :title REGEXP)'."
             (org-relay-locator nil)
             (org-relay-conflict-policy :error)
             (org-relay-remote-delete-policy :unlink)
-            (org-relay-save-buffers :opened-only))
+            (org-relay-save-buffers :opened-only)
+            (org-relay-after-sync-functions nil))
        (unwind-protect
            (progn
              (dolist (spec file-specs)

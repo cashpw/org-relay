@@ -506,11 +506,15 @@ Installs a tripwire on broken `org-mem-file-by-id'."
          :unlink (org-relay-org--read-entry-at-point) ctx)
         (should (org-relay-test-heading-p (list buf :id "id-u")
                   :exists t :title "Unlink me" :relay-ref nil :relay-base nil))
-        ;; 2. :archive strips refs BEFORE archiving to _archive file.
+        ;; 2. :archive strips refs BEFORE archiving to _archive file, without auto-saving.
         (org-relay-org--goto-id-in-buffer "id-a")
         (org-relay-org--apply-remote-delete
          :archive (org-relay-org--read-entry-at-point) ctx)
         (should (org-relay-test-heading-p (list buf :id "id-a") :exists nil))
+        (let ((arch-buf (find-buffer-visiting archive-file)))
+          (should (buffer-live-p arch-buf))
+          (should (buffer-modified-p arch-buf))
+          (should-not (file-exists-p archive-file)))
         (should (org-relay-test-heading-p (list archive-file :id "id-a")
                   :exists t :title "Archive me" :relay-ref nil :relay-base nil))
         ;; 3. :archive on already-archived entry degrades to :unlink (no re-archive!).
@@ -578,25 +582,32 @@ Installs a tripwire on broken `org-mem-file-by-id'."
         (with-current-buffer closed-buf
           (goto-char (point-min))
           (org-relay-org--apply-patch-at-point '(:title "Edited sync-opened")))
-        (let ((unsaved (org-relay-org--finish-buffers
-                        (list open-buf closed-buf) pre-existing :opened-only)))
-          (should (equal unsaved (list open-buf)))
+        (let ((fin (org-relay-org--finish-buffers
+                    (list open-buf closed-buf) (list closed-buf)
+                    pre-existing :opened-only)))
+          (should (equal (plist-get fin :unsaved-buffers) (list open-buf)))
+          (should (equal (plist-get fin :saved-files) (list closed-file)))
+          (should (null (plist-get fin :save-errors)))
           (should (buffer-modified-p open-buf))
           (should-not (buffer-live-p closed-buf))
           (should (org-relay-test-heading-p (list closed-file :title "Edited sync-opened")
                     :exists t))))
       ;; 5. finish-buffers :all saves pre-opened buffer too.
-      (let ((unsaved (org-relay-org--finish-buffers
-                      (list open-buf) (list open-buf) :all)))
-        (should (null unsaved))
+      (let ((fin (org-relay-org--finish-buffers
+                  (list open-buf) nil (list open-buf) :all)))
+        (should (null (plist-get fin :unsaved-buffers)))
+        (should (equal (plist-get fin :saved-files) (list open-file)))
+        (should (null (plist-get fin :save-errors)))
         (should-not (buffer-modified-p open-buf)))
       ;; 6. finish-buffers :never leaves modified buffers unsaved.
       (with-current-buffer open-buf
         (goto-char (point-min))
         (org-relay-org--apply-patch-at-point '(:title "Unsaved under never")))
-      (let ((unsaved (org-relay-org--finish-buffers
-                      (list open-buf) (list open-buf) :never)))
-        (should (equal unsaved (list open-buf)))
+      (let ((fin (org-relay-org--finish-buffers
+                  (list open-buf) nil (list open-buf) :never)))
+        (should (equal (plist-get fin :unsaved-buffers) (list open-buf)))
+        (should (null (plist-get fin :saved-files)))
+        (should (null (plist-get fin :save-errors)))
         (should (buffer-modified-p open-buf)))
       ;; 7. resolve-point-marker works in org-mode, org-agenda-mode, and rejects invalid points.
       (let ((hd-marker
@@ -987,6 +998,123 @@ Installs a tripwire on broken `org-mem-file-by-id'."
                   :exists nil))
         (should-error
          (org-relay-test-heading-p (list inbox :id "id-s1") :bogus-key t))))))
+
+(ert-deftest org-relay-org-finish-buffers-tracking-and-save-error-isolation ()
+  "Separate opened vs mutated buffers and isolate per-buffer save errors."
+  (org-relay-test-with-vault vault
+      '(("untouched.org" :open t :content "* Disk\n" :modified "* User draft\n")
+        ("clean.org" "* Clean on disk\n")
+        ("fail.org" "* Fail save\n")
+        ("ok.org" "* Succeed save\n")
+        ("after-err.org" "* After-save hook error\n"))
+    (let* ((untouched-file (org-relay-test-vault-file vault "untouched.org"))
+           (untouched-buf (find-buffer-visiting untouched-file))
+           (clean-file (org-relay-test-vault-file vault "clean.org"))
+           (fail-file (org-relay-test-vault-file vault "fail.org"))
+           (ok-file (org-relay-test-vault-file vault "ok.org"))
+           (after-file (org-relay-test-vault-file vault "after-err.org"))
+           (pre-existing (copy-sequence (buffer-list)))
+           (clean-buf (find-file-noselect clean-file))
+           (fail-buf (find-file-noselect fail-file))
+           (ok-buf (find-file-noselect ok-file))
+           (after-buf (find-file-noselect after-file))
+           (in-sync-seen nil))
+      (dolist (pair (list (cons fail-buf "Fail mutated")
+                          (cons ok-buf "Succeed mutated")
+                          (cons after-buf "After-save mutated")))
+        (with-current-buffer (car pair)
+          (org-mode)
+          (goto-char (point-min))
+          (org-relay-org--apply-patch-at-point (list :title (cdr pair)))))
+      (with-current-buffer fail-buf
+        (add-hook 'write-file-functions
+                  (lambda ()
+                    (push org-relay--in-sync in-sync-seen)
+                    (signal 'file-error '("Simulated disk full")))
+                  nil t))
+      (with-current-buffer after-buf
+        (add-hook 'after-save-hook
+                  (lambda ()
+                    (push org-relay--in-sync in-sync-seen)
+                    (error "Simulated after-save failure"))
+                  nil t))
+      ;; 1. Untouched dirty buffer in opened-buffers is never saved under :all;
+      ;;    clean sync-opened buffer is killed cleanly without reporting.
+      (let ((fin1 (org-relay-org--finish-buffers
+                   nil (list untouched-buf clean-buf) pre-existing :all)))
+        (should (null (plist-get fin1 :unsaved-buffers)))
+        (should (null (plist-get fin1 :saved-files)))
+        (should (null (plist-get fin1 :save-errors)))
+        (should (buffer-modified-p untouched-buf))
+        (should-not (buffer-live-p clean-buf)))
+      ;; 2. Save errors under :opened-only keep fail-buf alive in :unsaved-buffers,
+      ;;    still save ok-buf and after-buf, and record canonical paths + errors.
+      (let* ((fin2 (org-relay-org--finish-buffers
+                    (list fail-buf ok-buf after-buf)
+                    (list fail-buf ok-buf after-buf)
+                    pre-existing
+                    :opened-only))
+             (errs (plist-get fin2 :save-errors)))
+        (should (equal (plist-get fin2 :unsaved-buffers) (list fail-buf)))
+        (should (equal (plist-get fin2 :saved-files) (list ok-file after-file)))
+        (should (= (length errs) 2))
+        (should (eq (plist-get (nth 0 errs) :scope) :source))
+        (should (null (plist-get (nth 0 errs) :op)))
+        (should (equal (plist-get (nth 0 errs) :detail)
+                       (list :reason :save-error
+                             :file fail-file
+                             :buffer (buffer-name fail-buf))))
+        (should (string-search "Simulated disk full"
+                               (plist-get (nth 0 errs) :message)))
+        (should (eq (plist-get (plist-get (nth 1 errs) :detail) :reason)
+                    :save-error))
+        (should (equal (plist-get (plist-get (nth 1 errs) :detail) :file)
+                       after-file))
+        (should (buffer-live-p fail-buf))
+        (should (buffer-modified-p fail-buf))
+        (should-not (buffer-live-p ok-buf))
+        (should-not (buffer-live-p after-buf))
+        (should (org-relay-test-heading-p (list ok-file :title "Succeed mutated")
+                  :exists t))
+        (should (org-relay-test-heading-p (list after-file :title "After-save mutated")
+                  :exists t))
+        (should (and in-sync-seen (cl-every #'identity in-sync-seen)))
+        (should-not org-relay--in-sync)))))
+
+(ert-deftest org-relay-org-insert-heading-rolls-back-partial-failure ()
+  "Invalid priority or mid-insert failure leaves no leaked dirty buffer."
+  (org-relay-test-with-vault vault
+      '(("existing.org" :open t :content "* Keep\n"))
+    (let* ((new-file (org-relay-test-vault-file vault "brand-new.org"))
+           (open-file (org-relay-test-vault-file vault "existing.org"))
+           (open-buf (find-buffer-visiting open-file)))
+      ;; 1. Invalid priority fails validation before opening/modifying file.
+      (let ((err (should-error
+                  (org-relay-org--insert-heading
+                   (list :file new-file :outline-path '("Work") :create-missing t)
+                   '(:title "Bad prio" :priority 999))
+                  :type 'org-relay-item-error)))
+        (should (eq (plist-get (cddr err) :reason) :invalid-priority))
+        (should-not (find-buffer-visiting new-file)))
+      ;; 2. Mid-insert error after ancestor creation rolls back and kills new buf.
+      (cl-letf (((symbol-function 'org-relay-org--apply-patch-at-point)
+                 (lambda (_patch)
+                   (signal 'org-relay-item-error '("Boom during patch")))))
+        (should-error
+         (org-relay-org--insert-heading
+          (list :file new-file :outline-path '("Ancestor") :create-missing t)
+          '(:title "Child"))
+         :type 'org-relay-item-error)
+        (should-not (find-buffer-visiting new-file))
+        ;; Pre-existing open buffer rolls back ancestor without becoming dirty.
+        (should-error
+         (org-relay-org--insert-heading
+          (list :file open-file :outline-path '("Ancestor") :create-missing t)
+          '(:title "Child"))
+         :type 'org-relay-item-error)
+        (should-not (buffer-modified-p open-buf))
+        (should (equal (with-current-buffer open-buf (buffer-string))
+                       "* Keep\n"))))))
 
 (provide 'org-relay-org-test)
 

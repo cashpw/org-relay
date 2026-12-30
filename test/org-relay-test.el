@@ -737,7 +737,8 @@
         (should (org-relay-test-report-p r
                   :clean t
                   :applied-count 2
-                  :unsaved-buffers (list open-buf)))
+                  :unsaved-buffers (list open-buf)
+                  :saved-files (list disk)))
         (should-not (find-buffer-visiting disk))
         (should (org-relay-test-heading-p (list disk :id "id-1") :title "New 1"))
         (should (buffer-modified-p open-buf))))
@@ -753,7 +754,8 @@
         (should (org-relay-test-report-p r
                   :clean t
                   :applied-count 2
-                  :unsaved-buffers nil))
+                  :unsaved-buffers nil
+                  :saved-files (list :set (list disk open))))
         (should-not (find-buffer-visiting disk))
         (should-not (buffer-modified-p open-buf))))
     ;; :never leaves both modified in :unsaved-buffers.
@@ -767,6 +769,7 @@
         (should (org-relay-test-report-p r
                   :clean t
                   :applied-count 2
+                  :saved-files nil
                   :unsaved-buffers
                   (list :set (list (find-buffer-visiting disk)
                                    (find-buffer-visiting open)))))))))
@@ -1546,6 +1549,571 @@
                               "--batch" "-Q" "-L" root "--eval" probe)))
         (should (= rc 0))
         (should (string= (buffer-string) "PURE"))))))
+
+;;; Section 12: Post-sync hooks, re-entrancy, post-write ops, and save lifecycle
+
+(defun org-relay-test--report-keys (report)
+  "Return the sorted list of plist keys present in REPORT."
+  (sort (cl-loop for k in report by #'cddr collect k)
+        (lambda (a b) (string< (symbol-name a) (symbol-name b)))))
+
+(ert-deftest org-relay-after-sync-hook-dispatch-skips-and-error-isolation ()
+  "Verify hook timing, return identity, skips, :depth, error isolation, and quit."
+  (let* ((it1 (org-relay-item-create :remote-id "1" :title "From s1" :status :open))
+         (it2 (org-relay-item-create :remote-id "2" :title "From s2" :status :open)))
+    (org-relay-test-with-scenario
+        (:files '(("s1.org" "") ("s2.org" ""))
+         :source-name 's1
+         :remote-items (list it1)
+         :next-cursor "cur-s1")
+      (let* ((f1 (org-relay-test-vault-file vault "s1.org"))
+             (f2 (org-relay-test-vault-file vault "s2.org"))
+             (be2 (org-relay-test-fake-backend-create
+                   :items (list it2) :next-cursor "cur-s2"))
+             (src2 (org-relay-source-create :name 's2 :backend be2 :target f2))
+             (org-relay-sources (list source src2))
+             (events nil)
+             (seen-reports nil)
+             (warnings-seen nil))
+        (setf (org-relay-source-target source) f1)
+        ;; 1. sync-all (interactive): runs once after save, cursor commit, and render,
+        ;;    preserving exact return identity and :depth order.
+        (let ((org-relay-after-sync-functions nil))
+          (add-hook 'org-relay-after-sync-functions
+                    (lambda (rs)
+                      (push (list :depth 50
+                                  :cursor-s1 (org-relay-test--cursor 's1)
+                                  :cursor-s2 (org-relay-test--cursor 's2)
+                                  :f1-closed (null (find-buffer-visiting f1))
+                                  :report-buf
+                                  (and (get-buffer org-relay-report-buffer-name)
+                                       (with-current-buffer
+                                           org-relay-report-buffer-name
+                                         (string-search "Source: s2"
+                                                        (buffer-string)))))
+                            events)
+                      (setq seen-reports rs))
+                    50)
+          (add-hook 'org-relay-after-sync-functions
+                    (lambda (_rs) (push :depth-neg events))
+                    -20)
+          (cl-letf (((symbol-function 'display-buffer) #'ignore))
+            (let ((ret (call-interactively #'org-relay-sync-all)))
+              (should (eq ret seen-reports))
+              (should (= (length ret) 2))
+              (should (eq (car (last events)) :depth-neg))
+              (let ((late (car events)))
+                (should (equal (plist-get late :cursor-s1) "cur-s1"))
+                (should (equal (plist-get late :cursor-s2) "cur-s2"))
+                (should (plist-get late :f1-closed))
+                (should (plist-get late :report-buf))))))
+        ;; 2. sync-source passes exact 1-element (list report) and preserves identity.
+        (let ((org-relay-after-sync-functions nil)
+              (calls nil))
+          (add-hook 'org-relay-after-sync-functions (lambda (rs) (push rs calls)))
+          (let ((rep (org-relay-sync-source 's1)))
+            (should (= (length calls) 1))
+            (should (= (length (car calls)) 1))
+            (should (eq (caar calls) rep))))
+        ;; 3. Skips on empty org-relay-sources, dry-run, and all 5 *-at-point commands.
+        (let ((org-relay-after-sync-functions nil)
+              (fired 0))
+          (add-hook 'org-relay-after-sync-functions (lambda (_rs) (cl-incf fired)))
+          (let ((org-relay-sources nil))
+            (should (null (org-relay-sync-all))))
+          (org-relay-dry-run)
+          (org-relay-sync-all t)
+          (org-relay-sync-source 's1 t)
+          (let ((buf (find-file-noselect f1)))
+            (with-current-buffer buf
+              (goto-char (point-min))
+              (org-relay-sync-item-at-point)
+              (org-relay-sync-item-at-point-maybe
+               (list :type 'todo-state-change :position (point-marker)))
+              (org-relay-unlink-at-point)
+              (org-relay-push-new-at-point 's1)
+              (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) t)))
+                (org-relay-delete-at-point))))
+          (should (= fired 0)))
+        ;; 4. Stage 1 source error still fires hook with :applied nil.
+        (let ((org-relay-after-sync-functions nil)
+              (observed nil))
+          (setf (org-relay-test-fake-backend-on-pull backend)
+                (lambda (&rest _)
+                  (signal 'org-relay-source-error '("Auth expired"))))
+          (add-hook 'org-relay-after-sync-functions (lambda (rs) (setq observed rs)))
+          (let ((rep (org-relay-sync-source 's1)))
+            (should (= (length observed) 1))
+            (should (eq (car observed) rep))
+            (should (null (plist-get rep :applied)))
+            (should (org-relay-test-report-p rep :error-scopes '(:source)))))
+        ;; 5. Error isolation (debug-on-error nil) and non-nil return do not short-circuit.
+        (let ((org-relay-after-sync-functions nil)
+              (debug-on-error nil)
+              (order nil))
+          (setf (org-relay-test-fake-backend-on-pull backend) nil)
+          (add-hook 'org-relay-after-sync-functions
+                    (lambda (_rs) (push :third order) nil) 30)
+          (add-hook 'org-relay-after-sync-functions
+                    (lambda (_rs) (push :second-err order) (error "Hook boom")) 20)
+          (add-hook 'org-relay-after-sync-functions
+                    (lambda (_rs) (push :first-truthy order) 'non-nil-result) 10)
+          (cl-letf (((symbol-function 'display-warning)
+                     (lambda (type msg &rest _)
+                       (push (cons type msg) warnings-seen))))
+            (org-relay-sync-source 's1))
+          (should (equal (nreverse order) '(:first-truthy :second-err :third)))
+          (should (= (length warnings-seen) 1))
+          (should (eq (caar warnings-seen) 'org-relay))
+          (should (string-search "Hook boom" (cdar warnings-seen))))
+        ;; 6. C-g (quit) in a hook propagates cleanly.
+        (let ((org-relay-after-sync-functions nil)
+              (debug-on-error nil)
+              (quitted nil))
+          (add-hook 'org-relay-after-sync-functions
+                    (lambda (_rs) (signal 'quit nil)))
+          (condition-case nil
+              (org-relay-sync-source 's1)
+            (quit (setq quitted t)))
+          (should quitted))))))
+
+(ert-deftest org-relay-reentrant-sync-guard ()
+  "Reject live re-entrant sync from hooks, direct --run-source, and after-save."
+  (let* ((it1 (org-relay-item-create :remote-id "1" :title "Task 1" :status :open)))
+    (org-relay-test-with-scenario
+        (:files '(("inbox.org" ""))
+         :remote-items (list it1)
+         :initial-cursor "cur-1"
+         :next-cursor "cur-2")
+      ;; 1. Hook calling sync-source / sync-all / --run-source gets :reentrant-sync,
+      ;;    emits one warning without recursing, and still runs later hooks.
+      (let ((org-relay-after-sync-functions nil)
+            (debug-on-error nil)
+            (hook-runs 0)
+            (later-ran nil)
+            (reasons nil)
+            (warnings-seen nil)
+            (trigger-fired nil))
+        (add-hook 'org-relay-after-sync-functions
+                  (lambda (_rs)
+                    (cl-incf hook-runs)
+                    ;; Direct inspection of :reentrant-sync on all 3 entrypoints.
+                    (dolist (thunk (list (lambda () (org-relay-sync-all))
+                                         (lambda () (org-relay-sync-source 'vikunja))
+                                         (lambda () (org-relay--run-source source))))
+                      (let ((err (should-error (funcall thunk)
+                                               :type 'org-relay-source-error)))
+                        (push (plist-get (cddr err) :reason) reasons)))
+                    ;; org-relay--in-sync also suppresses trigger-hook re-entry.
+                    (setq trigger-fired (org-relay-sync-item-at-point-maybe))
+                    ;; Uncaught re-entrant sync must be caught and warned cleanly.
+                    (org-relay-sync-source 'vikunja))
+                  10)
+        (add-hook 'org-relay-after-sync-functions
+                  (lambda (_rs) (setq later-ran t))
+                  20)
+        (cl-letf (((symbol-function 'display-warning)
+                   (lambda (type msg &rest _)
+                     (push (cons type msg) warnings-seen))))
+          (org-relay-sync-source 'vikunja))
+        (should (= hook-runs 1))
+        (should later-ran)
+        (should-not trigger-fired)
+        (should (equal reasons '(:reentrant-sync :reentrant-sync :reentrant-sync)))
+        (should (= (length warnings-seen) 1))
+        (should (string-search "live sync" (cdar warnings-seen)))
+        (should (= (length (org-relay-test-calls-for backend 'pull)) 1))))
+    ;; 2. Re-entrant sync from after-save-hook during finish-buffers is rejected
+    ;;    with :reentrant-sync, captured as :save-error, and blocks cursor commit.
+    (org-relay-test-with-scenario
+        (:files '(("inbox.org" ""))
+         :remote-items (list it1)
+         :initial-cursor "cur-1"
+         :next-cursor "cur-2")
+      (let* ((inbox (org-relay-test-vault-file vault "inbox.org"))
+             (after-save-hook
+              (list (lambda ()
+                      (when (equal (org-relay--canonical-path (buffer-file-name))
+                                   inbox)
+                        (org-relay-sync-source 'vikunja)))))
+             (rep (org-relay-sync-source 'vikunja)))
+        (should (org-relay-test-report-p rep
+                  :saved-files (list inbox)
+                  :error-scopes '(:source)))
+        (should (eq (plist-get (plist-get (car (plist-get rep :errors)) :detail)
+                               :reason)
+                    :save-error))
+        (should (string-search "reentrant-sync"
+                               (plist-get (car (plist-get rep :errors)) :message)))
+        (should (= (length (org-relay-test-calls-for backend 'pull)) 1))
+        (should (equal (org-relay-test--cursor) "cur-1"))))))
+
+(ert-deftest org-relay-applied-ops-post-write-state-and-pure-planned-ops ()
+  "Verify 8-key report shape and post-write `:applied' vs pure `:ops' state."
+  (let* ((expected-keys '(:applied :conflicts :errors :ops :saved-files
+                          :source-name :unsaved-buffers :warnings))
+         (imp-item (org-relay-item-create
+                    :remote-id "imp-1" :revision "r1"
+                    :title "Imported meeting" :status :open))
+         (upd-base (org-relay-item-create
+                    :remote-id "upd-1" :revision "r1"
+                    :title "Before title" :status :open
+                    :extras '((eligible . nil))))
+         (upd-remote-pull (org-relay-item-create
+                           :remote-id "upd-2" :revision "r2"
+                           :title "Pulled title" :status :open))
+         (upd-pull-base (org-relay-item-create
+                         :remote-id "upd-2" :revision "r1"
+                         :title "Old pulled" :status :open))
+         (del-base (org-relay-item-create
+                    :remote-id "del-1" :revision "r1"
+                    :title "Deleted remote" :status :open)))
+    ;; 1. Batch :import, :update (push + pull), and :remote-deleted.
+    (org-relay-test-with-scenario
+        (:files `(("inbox.org"
+                   ,(concat
+                     (org-relay-test-org-heading
+                      :id "id-upd-1" :todo "TODO" :title "Local edited"
+                      :props '(("ELIGIBLE" . "old-val"))
+                      :base-item upd-base :source-name 'vikunja)
+                     (org-relay-test-org-heading
+                      :id "id-upd-2" :todo "TODO" :title "Old pulled"
+                      :base-item upd-pull-base :source-name 'vikunja)
+                     (org-relay-test-org-heading
+                      :id "id-del-1" :todo "TODO" :title "Deleted remote"
+                      :base-item del-base :source-name 'vikunja))))
+         :remote-items (list imp-item upd-base upd-remote-pull)
+         :remote-delete-policy :delete
+         :source-opts
+         (list :item->patch
+               (lambda (item entry fields ctx)
+                 (let ((patch (org-relay-default-item->patch
+                               item entry fields ctx)))
+                   (if (equal (org-relay-item-remote-id item) "upd-1")
+                       (org-relay-patch-set-props
+                        patch entry '(("ELIGIBLE" . "new-val")))
+                     patch))))
+         :backend-opts
+         (list :on-update
+               (lambda (be item remote _fields)
+                 (let ((saved (org-relay-item-copy item)))
+                   (setf (org-relay-item-remote-id saved)
+                         (org-relay-item-remote-id remote)
+                         (org-relay-item-revision saved) "rev-server-99"
+                         (org-relay-item-title saved) "Server canonical")
+                   (org-relay-test-fake-put be saved)
+                   saved))))
+      (let* ((inbox (org-relay-test-vault-file vault "inbox.org"))
+             (rep (org-relay-sync-source 'vikunja))
+             (ops (plist-get rep :ops))
+             (applied (plist-get rep :applied)))
+        (should (equal (org-relay-test--report-keys rep) expected-keys))
+        (should (org-relay-test-report-p rep
+                  :clean t
+                  :op-counts '(:import 1 :update 2 :remote-deleted 1)
+                  :applied-count 4
+                  :saved-files (list inbox)))
+        ;; :import -> pure :ops (entry nil), post-write :applied (minted ID/REF/BASE/file).
+        (let* ((plan-imp (org-relay-test-op-by ops "imp-1"))
+               (app-imp (org-relay-test-op-by applied "imp-1"))
+               (app-entry (org-relay-op-entry app-imp)))
+          (should (null (org-relay-op-entry plan-imp)))
+          (should (org-relay-entry-p app-entry))
+          (should (equal (org-relay-entry-file app-entry) inbox))
+          (should (stringp (org-relay-entry-prop app-entry "ID")))
+          (should (equal (org-relay-entry-prop app-entry "RELAY_REF")
+                         "vikunja/imp-1"))
+          (should (stringp (org-relay-entry-prop app-entry "RELAY_BASE")))
+          (should (org-relay-test-heading-p
+                    (list inbox :id (org-relay-entry-prop app-entry "ID"))
+                    :relay-base (org-relay-entry-prop app-entry "RELAY_BASE"))))
+        ;; Pushed :update -> keeps pre-write entry (old ELIGIBLE/title) + saved-item!
+        (let* ((plan-u1 (org-relay-test-op-by ops "upd-1"))
+               (app-u1 (org-relay-test-op-by applied "upd-1")))
+          (should (equal (org-relay-item-revision (org-relay-op-remote-item plan-u1))
+                         "r1"))
+          (should (equal (org-relay-entry-title (org-relay-op-entry app-u1))
+                         "Local edited"))
+          (should (equal (org-relay-entry-prop (org-relay-op-entry app-u1) "ELIGIBLE")
+                         "old-val"))
+          (should (equal (org-relay-item-revision (org-relay-op-remote-item app-u1))
+                         "rev-server-99"))
+          (should (equal (org-relay-item-title (org-relay-op-remote-item app-u1))
+                         "Server canonical"))
+          (should (org-relay-test-heading-p (list inbox :id "id-upd-1")
+                    :title "Server canonical"
+                    :prop '("ELIGIBLE" . "new-val"))))
+        ;; Pulled :update -> keeps pre-write entry and pulled remote-item.
+        (let ((app-u2 (org-relay-test-op-by applied "upd-2")))
+          (should (equal (org-relay-entry-title (org-relay-op-entry app-u2))
+                         "Old pulled"))
+          (should (equal (org-relay-item-title (org-relay-op-remote-item app-u2))
+                         "Pulled title")))
+        ;; :remote-deleted -> retains pre-delete entry (:ID:, :RELAY_REF:, :file).
+        (let ((app-del (org-relay-test-op-by applied "del-1")))
+          (should (equal (org-relay-entry-prop (org-relay-op-entry app-del) "ID")
+                         "id-del-1"))
+          (should (equal (org-relay-entry-prop (org-relay-op-entry app-del) "RELAY_REF")
+                         "vikunja/del-1"))
+          (should (equal (org-relay-entry-file (org-relay-op-entry app-del))
+                         inbox)))))
+    ;; 2. Batch :export and push-new-at-point + sync-item-at-point 8-key shape.
+    (org-relay-test-with-scenario
+        (:files '(("export.org" "* TODO Batch export\n")
+                  ("push.org" :open t :content "* TODO Push at point\n")))
+      (let* ((exp-file (org-relay-test-vault-file vault "export.org"))
+             (push-file (org-relay-test-vault-file vault "push.org"))
+             (org-relay-locator
+              (list :managed
+                    (lambda (_src)
+                      (list (list :file exp-file :id nil :pos 1)))
+                    :by-id #'org-relay-org--by-id-default))
+             (rep-exp (org-relay-sync-source 'vikunja))
+             (plan-exp (car (plist-get rep-exp :ops)))
+             (app-exp (car (plist-get rep-exp :applied))))
+        (should (org-relay-test-report-p rep-exp
+                  :clean t :op-counts '(:export 1) :applied-count 1
+                  :saved-files (list exp-file)))
+        ;; Planned :ops stays pure (no :RELAY_REF:, remote-item nil).
+        (should (null (org-relay-op-remote-item plan-exp)))
+        (should (null (org-relay-entry-prop (org-relay-op-entry plan-exp) "RELAY_REF")))
+        ;; Applied :export carries post-write entry and saved-item!
+        (should (org-relay-test-item-p (org-relay-op-remote-item app-exp)
+                  :remote-id "1" :revision "rev-1"))
+        (let ((e (org-relay-op-entry app-exp)))
+          (should (equal (org-relay-entry-file e) exp-file))
+          (should (stringp (org-relay-entry-prop e "ID")))
+          (should (equal (org-relay-entry-prop e "RELAY_REF") "vikunja/1"))
+          (should (stringp (org-relay-entry-prop e "RELAY_BASE"))))
+        ;; push-new-at-point: pure :ops + post-write :applied + 8 keys.
+        (with-current-buffer (find-buffer-visiting push-file)
+          (goto-char (point-min))
+          (let* ((rep-push (org-relay-push-new-at-point 'vikunja))
+                 (p-op (car (plist-get rep-push :ops)))
+                 (a-op (car (plist-get rep-push :applied))))
+            (should (equal (org-relay-test--report-keys rep-push) expected-keys))
+            (should (null (org-relay-op-remote-item p-op)))
+            (should (null (org-relay-entry-prop (org-relay-op-entry p-op) "RELAY_REF")))
+            (should (org-relay-test-item-p (org-relay-op-remote-item a-op)
+                      :remote-id "2" :revision "rev-2"))
+            (should (equal (org-relay-entry-file (org-relay-op-entry a-op))
+                           push-file))
+            (should (stringp (org-relay-entry-prop (org-relay-op-entry a-op) "ID")))
+            (should (equal (org-relay-entry-prop (org-relay-op-entry a-op) "RELAY_REF")
+                           "vikunja/2"))
+            (should (stringp (org-relay-entry-prop (org-relay-op-entry a-op)
+                                                   "RELAY_BASE")))
+            ;; sync-item-at-point also returns the exact 8-key report shape.
+            (let ((rep-one (org-relay-sync-item-at-point)))
+              (should (equal (org-relay-test--report-keys rep-one)
+                             expected-keys)))))))))
+
+(ert-deftest org-relay-saved-files-archive-and-save-error-lifecycle ()
+  "Verify :saved-files, untouched dirty buffers, archive policies, and save errors."
+  (let* ((base1 (org-relay-item-create :remote-id "1" :title "Item 1" :status :open))
+         (base2 (org-relay-item-create :remote-id "2" :title "Item 2" :status :open))
+         (rem1 (org-relay-item-create :remote-id "1" :title "New 1" :status :open))
+         (rem2 (org-relay-item-create :remote-id "2" :title "New 2" :status :open))
+         (h1 (org-relay-test-org-heading
+              :id "id-1" :todo "TODO" :title "Item 1"
+              :base-item base1 :source-name 'vikunja)))
+    ;; 1. Unrelated pre-existing dirty buffer is NOT saved under :all and NOT reported
+    ;;    on :noop (batch or at-point) or failed update.
+    (org-relay-test-with-scenario
+        (:files `(("dirty.org"
+                   :open t
+                   :content ,h1
+                   :modified ,(concat h1 "* Unrelated user draft\n")))
+         :remote-items (list base1)
+         :save-buffers :all)
+      (let* ((dirty-file (org-relay-test-vault-file vault "dirty.org"))
+             (dirty-buf (find-buffer-visiting dirty-file)))
+        (should (org-relay-test-report-p (org-relay-sync-source 'vikunja)
+                  :clean t :op-counts '(:noop 1) :applied-count 0
+                  :unsaved-buffers nil :saved-files nil))
+        (should (buffer-modified-p dirty-buf))
+        (with-current-buffer dirty-buf
+          (goto-char (point-min))
+          (should (org-relay-test-report-p (org-relay-sync-item-at-point)
+                    :clean t :op-counts '(:noop 1) :applied-count 0
+                    :unsaved-buffers nil :saved-files nil))
+          (should (buffer-modified-p dirty-buf)))
+        ;; Backend item error on an edited heading also leaves dirty buffer unsaved.
+        (with-current-buffer dirty-buf
+          (goto-char (point-min))
+          (org-relay-org--apply-patch-at-point '(:title "Edited local")))
+        (setf (org-relay-test-fake-backend-on-update backend)
+              (lambda (&rest _)
+                (signal 'org-relay-item-error '("422 validation failed"))))
+        (should (org-relay-test-report-p (org-relay-sync-source 'vikunja)
+                  :applied-count 0
+                  :error-scopes '(:item)
+                  :unsaved-buffers nil
+                  :saved-files nil))
+        (should (buffer-modified-p dirty-buf))
+        ;; Dry-run also reports :saved-files nil.
+        (should (org-relay-test-report-p (car (org-relay-dry-run 'vikunja))
+                  :saved-files nil))))
+    ;; 2. Archive policy obeys :never, :opened-only, and :all for new and open archives.
+    ;;    (a) :never leaves both source and newly opened archive unsaved in memory.
+    (org-relay-test-with-scenario
+        (:files `(("inbox.org" ,h1))
+         :remote-delete-policy :archive
+         :save-buffers :never)
+      (let* ((inbox (org-relay-test-vault-file vault "inbox.org"))
+             (arch (org-relay-test-vault-file vault "inbox.org_archive"))
+             (rep (org-relay-sync-source 'vikunja)))
+        (should (org-relay-test-report-p rep
+                  :clean t :applied-count 1 :saved-files nil
+                  :unsaved-buffers
+                  (list :set (list (find-buffer-visiting inbox)
+                                   (find-buffer-visiting arch)))))
+        (should-not (file-exists-p arch))))
+    ;;    (b) :opened-only with newly opened archive reports both files in :saved-files.
+    (org-relay-test-with-scenario
+        (:files `(("inbox.org" ,h1))
+         :remote-delete-policy :archive
+         :save-buffers :opened-only)
+      (let* ((inbox (org-relay-test-vault-file vault "inbox.org"))
+             (arch (org-relay-test-vault-file vault "inbox.org_archive"))
+             (rep (org-relay-sync-source 'vikunja)))
+        (should (org-relay-test-report-p rep
+                  :clean t :applied-count 1 :unsaved-buffers nil
+                  :saved-files (list :set (list inbox arch))))
+        (should-not (find-buffer-visiting arch))))
+    ;;    (c) Pre-existing open archive buffer obeys :opened-only (unsaved) and :all (saved).
+    (org-relay-test-with-scenario
+        (:files `(("inbox.org" ,h1)
+                  ("inbox.org_archive" :open t :content ""))
+         :remote-delete-policy :archive
+         :save-buffers :opened-only)
+      (let* ((inbox (org-relay-test-vault-file vault "inbox.org"))
+             (arch (org-relay-test-vault-file vault "inbox.org_archive"))
+             (arch-buf (find-buffer-visiting arch))
+             (rep (org-relay-sync-source 'vikunja)))
+        (should (org-relay-test-report-p rep
+                  :clean t :applied-count 1
+                  :unsaved-buffers (list arch-buf)
+                  :saved-files (list inbox)))
+        (should (buffer-modified-p arch-buf))))
+    (org-relay-test-with-scenario
+        (:files `(("inbox.org" ,h1)
+                  ("inbox.org_archive" :open t :content ""))
+         :remote-delete-policy :archive
+         :save-buffers :all)
+      (let* ((inbox (org-relay-test-vault-file vault "inbox.org"))
+             (arch (org-relay-test-vault-file vault "inbox.org_archive"))
+             (arch-buf (find-buffer-visiting arch))
+             (rep (org-relay-sync-source 'vikunja)))
+        (should (org-relay-test-report-p rep
+                  :clean t :applied-count 1
+                  :unsaved-buffers nil
+                  :saved-files (list :set (list inbox arch))))
+        (should (buffer-live-p arch-buf))
+        (should-not (buffer-modified-p arch-buf))))
+    ;; 3. Save error isolates failed buffer, saves sibling, blocks cursor, and
+    ;;    warns in org-relay-delete-at-point.
+    (org-relay-test-with-scenario
+        (:files `(("f1.org" ,h1)
+                  ("f2.org"
+                   ,(org-relay-test-org-heading
+                     :id "id-2" :todo "TODO" :title "Item 2"
+                     :base-item base2 :source-name 'vikunja)))
+         :remote-items (list rem1 rem2)
+         :initial-cursor "cur-safe"
+         :next-cursor "cur-blocked"
+         :save-buffers :opened-only)
+      (let* ((f1 (org-relay-test-vault-file vault "f1.org"))
+             (f2 (org-relay-test-vault-file vault "f2.org")))
+        (cl-letf* ((orig-save (symbol-function 'save-buffer))
+                   ((symbol-function 'save-buffer)
+                    (lambda (&rest args)
+                      (when (equal (org-relay--canonical-path (buffer-file-name))
+                                   f1)
+                        (signal 'file-error '("Read-only filesystem")))
+                      (apply orig-save args))))
+          (let* ((rep (org-relay-sync-source 'vikunja))
+                 (f1-buf (find-buffer-visiting f1)))
+            (should (buffer-live-p f1-buf))
+            (should (buffer-modified-p f1-buf))
+            (should-not (find-buffer-visiting f2))
+            (should (org-relay-test-report-p rep
+                      :applied-count 2
+                      :unsaved-buffers (list f1-buf)
+                      :saved-files (list f2)
+                      :error-scopes '(:source)))
+            (should (eq (plist-get (plist-get (car (plist-get rep :errors)) :detail)
+                                   :reason)
+                        :save-error))
+            (should (org-relay-test-heading-p (list f2 :id "id-2") :title "New 2"))
+            (should (equal (org-relay-test--cursor) "cur-safe"))
+            ;; org-relay-delete-at-point still returns :ok and emits display-warning.
+            (let ((org-relay-save-buffers :all)
+                  (warnings-seen nil))
+              (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) t))
+                        ((symbol-function 'display-warning)
+                         (lambda (type msg &rest _)
+                           (push (cons type msg) warnings-seen))))
+                (with-current-buffer f1-buf
+                  (goto-char (point-min))
+                  (should (eq (org-relay-delete-at-point) :ok))))
+              (should (= (length warnings-seen) 1))
+              (should (eq (caar warnings-seen) 'org-relay))
+              (should (string-search "Read-only filesystem"
+                                     (cdar warnings-seen))))))))))
+
+(ert-deftest org-relay-412-retry-noop-warning-collection ()
+  "Collect 412-retry `next-op' warnings across `:noop' and `:applied' outcomes."
+  (let* ((base (org-relay-item-create
+                :remote-id "42" :revision "rev-1" :title "Old title"
+                :status :open :due (org-relay-test-date "2026-12-21")))
+         (h42 (org-relay-test-org-heading
+               :id "id-42" :todo "TODO" :title "Edited title"
+               :deadline "<2026-12-21 Mon>"
+               :base-item base :source-name 'vikunja))
+         (conflict-with
+          (lambda (rev due)
+            (lambda (be _item _remote _fields)
+              (org-relay-test-fake-put
+               be
+               (org-relay-item-create
+                :remote-id "42" :revision rev :read-only-fields '(title)
+                :title "Old title" :status :open
+                :due (org-relay-test-date due)))
+              :conflict)))
+         (ro-warn '(:satisfies
+                    (lambda (ws)
+                      (and (= (length ws) 1)
+                           (string-search "read-only" (car ws)))))))
+    ;; 1. Batch sync-source: 412 -> fresh item has title read-only -> :noop with warning.
+    (org-relay-test-with-scenario
+        (:files `(("inbox.org" ,h42))
+         :remote-items (list base)
+         :backend-opts
+         (list :on-update (funcall conflict-with "rev-2" "2026-12-21")))
+      (should (org-relay-test-report-p (org-relay-sync-source 'vikunja)
+                :applied-count 0 :errors nil :warnings ro-warn)))
+    ;; 2. sync-item-at-point: collects 412-retry warnings on BOTH :noop and :applied.
+    (org-relay-test-with-scenario
+        (:files `(("inbox.org" :open t :content ,h42))
+         :remote-items (list base))
+      (let ((buf (find-buffer-visiting
+                  (org-relay-test-vault-file vault "inbox.org"))))
+        ;; (a) 412 -> :noop with warning.
+        (setf (org-relay-test-fake-backend-on-update backend)
+              (funcall conflict-with "rev-2" "2026-12-21"))
+        (with-current-buffer buf
+          (goto-char (point-min))
+          (should (org-relay-test-report-p (org-relay-sync-item-at-point)
+                    :applied-count 0 :errors nil :warnings ro-warn)))
+        ;; (b) 412 -> pull-only :applied with read-only warning on local title edit.
+        (org-relay-test-fake-put backend base)
+        (setf (org-relay-test-fake-backend-on-update backend)
+              (funcall conflict-with "rev-3" "2026-12-30"))
+        (with-current-buffer buf
+          (goto-char (point-min))
+          (should (org-relay-test-report-p (org-relay-sync-item-at-point)
+                    :applied-count 1 :errors nil :warnings ro-warn)))))))
 
 (provide 'org-relay-test)
 
