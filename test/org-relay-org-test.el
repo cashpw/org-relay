@@ -42,6 +42,9 @@
 (require 'org-relay-test-helpers)
 
 (defvar org-relay-cursor-file)
+(defvar org-mem--truename<>metadata)
+(defvar org-mem-post-full-scan-functions)
+(defvar org-mem-post-targeted-scan-functions)
 
 ;;; Local helpers
 
@@ -1115,6 +1118,161 @@ Installs a tripwire on broken `org-mem-file-by-id'."
         (should-not (buffer-modified-p open-buf))
         (should (equal (with-current-buffer open-buf (buffer-string))
                        "* Keep\n"))))))
+
+(ert-deftest org-relay-org-finish-buffers-unmodified-modtime-and-visible-window ()
+  "Verify `:unmodified', pre-save modtime guard, visible-window guard, and atomic patch."
+  (org-relay-test-with-vault vault
+      '(("clean-open.org" :open t :content "* TODO Clean open\n")
+        ("dirty-open.org" :open t :content "* TODO Dirty open\n"
+                          :modified "* TODO Dirty open\n* User draft\n")
+        ("closed-sync.org" "* TODO Closed sync\n")
+        ("stale-save.org" :open t :content "* TODO Stale save\n")
+        ("shown-sync.org" "* TODO Shown sync\n"))
+    (let* ((clean-file (org-relay-test-vault-file vault "clean-open.org"))
+           (clean-buf (find-buffer-visiting clean-file))
+           (dirty-file (org-relay-test-vault-file vault "dirty-open.org"))
+           (dirty-buf (find-buffer-visiting dirty-file))
+           (closed-file (org-relay-test-vault-file vault "closed-sync.org"))
+           (stale-file (org-relay-test-vault-file vault "stale-save.org"))
+           (stale-buf (find-buffer-visiting stale-file))
+           (shown-file (org-relay-test-vault-file vault "shown-sync.org"))
+           (pre-existing (copy-sequence (buffer-list)))
+           (pre-clean (cl-remove-if #'buffer-modified-p pre-existing))
+           (closed-buf (find-file-noselect closed-file))
+           (shown-buf (find-file-noselect shown-file)))
+      (dolist (b (list clean-buf dirty-buf closed-buf stale-buf shown-buf))
+        (with-current-buffer b
+          (goto-char (point-min))
+          (org-relay-org--apply-patch-at-point '(:title "Patched"))))
+      ;; Externally touch stale-save.org AFTER patching, BEFORE finish-buffers.
+      (with-temp-file stale-file (insert "* TODO Changed on disk\n"))
+      (set-file-times stale-file (time-add (current-time) 15))
+      (cl-letf (((symbol-function 'ask-user-about-supersession-threat)
+                 (lambda (&rest _)
+                   (error "Must not prompt on supersession during finish-buffers")))
+                ((symbol-function 'get-buffer-window)
+                 (lambda (buf &optional _all)
+                   (when (eq buf shown-buf) (selected-window)))))
+        (let* ((fin (org-relay-org--finish-buffers
+                     (list clean-buf dirty-buf closed-buf stale-buf shown-buf)
+                     (list closed-buf shown-buf)
+                     pre-existing
+                     :unmodified
+                     pre-clean))
+               (errs (plist-get fin :save-errors)))
+          ;; clean-buf saved & stays open; dirty-buf stays unsaved; closed-buf saved & killed;
+          ;; shown-buf saved & NOT killed because visible in a window; stale-buf errors without prompting.
+          (should (equal (plist-get fin :saved-files)
+                         (list clean-file closed-file shown-file)))
+          (should (equal (plist-get fin :unsaved-buffers)
+                         (list dirty-buf stale-buf)))
+          (should (= (length errs) 1))
+          (should (eq (plist-get (plist-get (car errs) :detail) :reason)
+                      :save-error))
+          (should (string-search "changed on disk"
+                                 (downcase (plist-get (car errs) :message))))
+          (should (buffer-live-p clean-buf))
+          (should-not (buffer-modified-p clean-buf))
+          (should (buffer-live-p dirty-buf))
+          (should (buffer-modified-p dirty-buf))
+          (should-not (buffer-live-p closed-buf))
+          (should (buffer-live-p shown-buf))
+          (should-not (buffer-modified-p shown-buf))
+          (should (buffer-live-p stale-buf))
+          (should (buffer-modified-p stale-buf))))
+      ;; Non-mutated sync-opened buffer visible in window is also NOT killed.
+      (let* ((unmut-file (org-relay-test-vault-file vault "closed-sync.org"))
+             (pre2 (copy-sequence (buffer-list)))
+             (unmut-buf (find-file-noselect unmut-file)))
+        (cl-letf (((symbol-function 'get-buffer-window)
+                   (lambda (buf &optional _all)
+                     (when (eq buf unmut-buf) (selected-window)))))
+          (org-relay-org--finish-buffers nil (list unmut-buf) pre2 :opened-only)
+          (should (buffer-live-p unmut-buf))))
+      ;; apply-patch-at-point rolls back atomically on mid-patch error.
+      (org-relay-test-with-org-buffer "* TODO Original title\n"
+        (cl-letf (((symbol-function 'org-set-tags)
+                   (lambda (&rest _) (error "Tag boom"))))
+          (should-error
+           (org-relay-org--apply-patch-at-point
+            '(:title "Half patched" :tags ("a")))
+           :type 'error)
+          (should (equal (buffer-string) "* TODO Original title\n")))))))
+
+(ert-deftest org-relay-org-mem-non-blocking-empty-cache-and-on-ready ()
+  "Verify non-blocking busy check, empty-cache guard, and `:on-ready' hooks."
+  (let* ((source (org-relay-org-test--source 'vikunja))
+         (locator (org-relay-locator-org-mem))
+         (ready-p (plist-get locator :ready-p))
+         (busy-p (plist-get locator :busy-p))
+         (on-ready (plist-get locator :on-ready)))
+    (should (functionp ready-p))
+    (should (functionp busy-p))
+    (should (functionp on-ready))
+    (org-relay-test-with-vault vault nil
+      (let* ((disk (org-relay-test-vault-file vault "disk.org"))
+             (nodes (list (list :file disk :id "id-1" :level 1 :pos 1
+                                :props '(("RELAY_REF" . "vikunja/1")))))
+             (meta (make-hash-table :test #'equal))
+             (busy-id nil)
+             (org-mem--truename<>metadata meta)
+             (org-mem-post-full-scan-functions nil)
+             (org-mem-post-targeted-scan-functions nil))
+        (org-relay-org-test--call-with-org-mem
+         nodes
+         (lambda ()
+           (cl-letf (((symbol-function 'el-job-ng-busy-p)
+                      (lambda (id) (when (eq id busy-id) '(proc)))))
+             ;; 1. Empty cache fails fast in BOTH blocking and non-blocking modes.
+             (should-not (funcall ready-p))
+             (let ((err (should-error (funcall (plist-get locator :managed) source)
+                                      :type 'org-relay-source-error)))
+               (should (eq (plist-get (cddr err) :reason) :org-mem-unready)))
+             ;; 2. Populate cache, then test busy-p for BOTH 'org-mem-updater and 'org-mem.
+             (puthash disk t meta)
+             (dolist (jid '(org-mem-updater org-mem))
+               (setq busy-id jid)
+               (should (funcall busy-p))
+               (should-not (funcall ready-p))
+               (let ((org-relay-org-mem--non-blocking t))
+                 (let ((err (should-error (funcall (plist-get locator :managed) source)
+                                          :type 'org-relay-source-error)))
+                   (should (eq (plist-get (cddr err) :reason) :org-mem-unready)))))
+             ;; 3. Idle + populated cache succeeds in non-blocking mode without await.
+             (setq busy-id nil)
+             (should-not (funcall busy-p))
+             (should (funcall ready-p))
+             (let ((org-relay-org-mem--non-blocking t))
+               (should (= (length (funcall (plist-get locator :managed) source)) 1)))
+             ;; 4. :on-ready subscribes to both scan hooks, ignores unready scans,
+             ;;    fires once when ready, and cleans up both hooks.
+             (setq busy-id 'org-mem)
+             (let* ((fired 0)
+                    (unsub (funcall on-ready (lambda () (cl-incf fired)))))
+               (should (= (length org-mem-post-full-scan-functions) 1))
+               (should (= (length org-mem-post-targeted-scan-functions) 1))
+               (run-hook-with-args 'org-mem-post-targeted-scan-functions nil)
+               (should (= fired 0))
+               (setq busy-id nil)
+               (run-hook-with-args 'org-mem-post-targeted-scan-functions nil)
+               (should (= fired 1))
+               (should (null org-mem-post-full-scan-functions))
+               (should (null org-mem-post-targeted-scan-functions))
+               (funcall unsub))
+             ;; 5. Unsubscribing before ready removes listeners and blocks callback.
+             (setq busy-id 'org-mem-updater)
+             (let* ((fired 0)
+                    (unsub (funcall on-ready (lambda () (cl-incf fired)))))
+               (funcall unsub)
+               (should (null org-mem-post-full-scan-functions))
+               (should (null org-mem-post-targeted-scan-functions))
+               (setq busy-id nil)
+               (run-hook-with-args 'org-mem-post-full-scan-functions nil)
+               (should (= fired 0)))))
+         (lambda (_msg _secs)
+           (if org-relay-org-mem--non-blocking
+               (error "Must not call `org-mem-await' in non-blocking mode")
+             t)))))))
 
 (provide 'org-relay-org-test)
 

@@ -452,7 +452,12 @@ and BODY populate the corresponding struct slots."
   on-get
   on-create
   on-update
-  on-delete)
+  on-delete
+  on-begin-run
+  on-end-run
+  on-list-containers-async
+  on-pull-async
+  on-get-async)
 
 (cl-defun org-relay-test-fake-backend-create
     (&key items deleted-ids containers (pull-kind :full) next-cursor
@@ -460,7 +465,9 @@ and BODY populate the corresponding struct slots."
           (owned-fields '(title status priority tags start due body))
           (supported-statuses '(:open :done))
           (next-id 1) (rev 1)
-          on-pull on-get on-create on-update on-delete)
+          on-pull on-get on-create on-update on-delete
+          on-begin-run on-end-run
+          on-list-containers-async on-pull-async on-get-async)
   "Create an in-memory `org-relay-test-fake-backend'.
 ITEMS may be a hash table or list of `org-relay-item' structs."
   (let ((tbl (if (hash-table-p items)
@@ -486,7 +493,12 @@ ITEMS may be a hash table or list of `org-relay-item' structs."
      :on-get on-get
      :on-create on-create
      :on-update on-update
-     :on-delete on-delete)))
+     :on-delete on-delete
+     :on-begin-run on-begin-run
+     :on-end-run on-end-run
+     :on-list-containers-async on-list-containers-async
+     :on-pull-async on-pull-async
+     :on-get-async on-get-async)))
 
 (defun org-relay-test-fake-put (backend item)
   "Store a copy of ITEM in BACKEND's item table and return ITEM."
@@ -582,6 +594,32 @@ ITEMS may be a hash table or list of `org-relay-item' structs."
 (cl-defmethod org-relay-backend-supported-statuses ((backend org-relay-test-fake-backend))
   (org-relay-test-fake-backend-supported-statuses backend))
 
+(cl-defmethod org-relay-backend-begin-run ((backend org-relay-test-fake-backend))
+  (when-let* ((fn (org-relay-test-fake-backend-on-begin-run backend)))
+    (funcall fn backend)))
+
+(cl-defmethod org-relay-backend-end-run ((backend org-relay-test-fake-backend))
+  (when-let* ((fn (org-relay-test-fake-backend-on-end-run backend)))
+    (funcall fn backend)))
+
+(cl-defmethod org-relay-backend-list-containers-async
+    ((backend org-relay-test-fake-backend) on-success on-error)
+  (if-let* ((fn (org-relay-test-fake-backend-on-list-containers-async backend)))
+      (funcall fn backend on-success on-error)
+    (cl-call-next-method)))
+
+(cl-defmethod org-relay-backend-pull-async
+    ((backend org-relay-test-fake-backend) cursor on-success on-error)
+  (if-let* ((fn (org-relay-test-fake-backend-on-pull-async backend)))
+      (funcall fn backend cursor on-success on-error)
+    (cl-call-next-method)))
+
+(cl-defmethod org-relay-backend-get-async
+    ((backend org-relay-test-fake-backend) remote-id on-success on-error)
+  (if-let* ((fn (org-relay-test-fake-backend-on-get-async backend)))
+      (funcall fn backend remote-id on-success on-error)
+    (cl-call-next-method)))
+
 ;;; Section 5: Org heading builder, lazy-Org heading matcher, and vault/scenario macros
 
 (declare-function org-mode "org" ())
@@ -618,6 +656,9 @@ ITEMS may be a hash table or list of `org-relay-item' structs."
 (defvar org-relay-conflict-policy)
 (defvar org-relay-remote-delete-policy)
 (defvar org-relay-save-buffers)
+(defvar org-relay-push-budget-seconds)
+(defvar org-relay--active-async-syncs)
+(defvar org-relay--pending-trigger-mutations)
 (defvar org-relay-cursor-file)
 (defvar org-relay-after-sync-functions)
 
@@ -930,7 +971,10 @@ TARGET is `:point' or `(list FILE-OR-BUF :id ID | :title REGEXP)'."
             (org-relay-conflict-policy :error)
             (org-relay-remote-delete-policy :unlink)
             (org-relay-save-buffers :opened-only)
-            (org-relay-after-sync-functions nil))
+            (org-relay-push-budget-seconds nil)
+            (org-relay-after-sync-functions nil)
+            (org-relay--active-async-syncs nil)
+            (org-relay--pending-trigger-mutations nil))
        (unwind-protect
            (progn
              (dolist (spec file-specs)
@@ -1025,7 +1069,7 @@ TARGET is `:point' or `(list FILE-OR-BUF :id ID | :title REGEXP)'."
                      (org-relay-test--pick-plist
                       spec '(:map :owned-fields :conflict-policy
                              :remote-delete-policy :entry-filter
-                             :default-container))
+                             :default-container :sync-interval))
                      (plist-get spec :source-opts))))
             (org-relay-sources (list source))
             (org-relay-locator (org-relay-locator-files))

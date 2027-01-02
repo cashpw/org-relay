@@ -1517,7 +1517,7 @@
             (should (null warnings))))))))
 
 (ert-deftest org-relay-load-time-purity ()
-  "Requiring `org-relay' adds zero hooks, timers, or advice."
+  "Requiring `org-relay' and `org-relay-auto' adds zero hooks, timers, or advice."
   (let* ((root (file-name-directory
                 (directory-file-name
                  (file-name-directory
@@ -1529,20 +1529,25 @@
           (prin1-to-string
            '(progn
               (require 'org)
+              (require 'org-agenda)
               (let ((before (list (copy-sequence org-trigger-hook)
                                   (copy-sequence org-after-todo-state-change-hook)
                                   (copy-sequence after-save-hook)
+                                  (copy-sequence org-agenda-mode-hook)
                                   (copy-sequence timer-list)
                                   (copy-sequence timer-idle-list))))
                 (require 'org-relay)
+                (require 'org-relay-auto)
                 (let ((after (list org-trigger-hook
                                    org-after-todo-state-change-hook
                                    after-save-hook
+                                   org-agenda-mode-hook
                                    timer-list
                                    timer-idle-list)))
-                  (unless (equal before after)
-                    (error "Load-time side effect detected: %S -> %S"
-                           before after))
+                  (unless (and (equal before after)
+                               (null org-relay-after-sync-functions))
+                    (error "Load-time side effect detected: %S -> %S (after-sync=%S)"
+                           before after org-relay-after-sync-functions))
                   (princ "PURE")))))))
     (with-temp-buffer
       (let ((rc (call-process emacs nil t nil
@@ -2114,6 +2119,428 @@
           (goto-char (point-min))
           (should (org-relay-test-report-p (org-relay-sync-item-at-point)
                     :applied-count 1 :errors nil :warnings ro-warn)))))))
+
+;;; Section 13: Stage 1-4 re-entrancy, push budget, trigger queue, and async runner
+
+(ert-deftest org-relay-stage1-4-reentrancy-and-single-item-cancel-active-async ()
+  "Stage 1-4 binds `org-relay--in-sync', brackets `begin-run'/`end-run', and `*-at-point' cancels async."
+  (let* ((base (org-relay-item-create :remote-id "1" :title "Task 1" :status :open))
+         (h1 (org-relay-test-org-heading
+              :id "id-1" :todo "TODO" :title "Task 1"
+              :base-item base :source-name 'vikunja)))
+    (org-relay-test-with-scenario
+        (:files `(("inbox.org" :open t :content ,h1)
+                  ("new.org" :open t :content "* TODO Unlinked\n"))
+         :remote-items (list base))
+      (let* ((inbox (org-relay-test-vault-file vault "inbox.org"))
+             (inbox-buf (find-buffer-visiting inbox))
+             (new-buf (find-buffer-visiting (org-relay-test-vault-file vault "new.org")))
+             (lifecycle nil)
+             (stage1-reasons nil))
+        (setf (org-relay-test-fake-backend-on-begin-run backend)
+              (lambda (_be) (push 'begin lifecycle))
+              (org-relay-test-fake-backend-on-end-run backend)
+              (lambda (_be) (push 'end lifecycle))
+              (org-relay-test-fake-backend-on-pull backend)
+              (lambda (_be _cur)
+                (should org-relay--in-sync)
+                (with-current-buffer inbox-buf
+                  (goto-char (point-min))
+                  (dolist (thunk (list (lambda () (org-relay-sync-all))
+                                       (lambda () (org-relay-sync-source 'vikunja))
+                                       (lambda () (org-relay-sync-all-async))
+                                       (lambda () (org-relay-sync-source-async 'vikunja))
+                                       (lambda () (org-relay-sync-item-at-point))
+                                       (lambda () (org-relay-delete-at-point))
+                                       (lambda () (org-relay-unlink-at-point))))
+                    (let ((err (should-error (funcall thunk)
+                                             :type 'org-relay-source-error)))
+                      (push (plist-get (cddr err) :reason) stage1-reasons))))
+                (with-current-buffer new-buf
+                  (goto-char (point-min))
+                  (let ((err (should-error (org-relay-push-new-at-point 'vikunja)
+                                           :type 'org-relay-source-error)))
+                    (push (plist-get (cddr err) :reason) stage1-reasons)))
+                (list :kind :full :items (list base) :deleted-ids nil :next-cursor nil)))
+        (org-relay-sync-source 'vikunja)
+        (should (equal (nreverse lifecycle) '(begin end)))
+        (should (= (length stage1-reasons) 8))
+        (should (cl-every (lambda (r) (eq r :reentrant-sync)) stage1-reasons))
+        ;; Single-item commands cancel active async run for the source (firing :on-cancel).
+        (setf (org-relay-test-fake-backend-on-pull backend) nil
+              (org-relay-test-fake-backend-on-pull-async backend)
+              (lambda (_be _cur _ok _err) (lambda () nil)))
+        (dolist (action
+                 (list
+                  (lambda ()
+                    (with-current-buffer inbox-buf
+                      (goto-char (point-min))
+                      (org-relay-sync-item-at-point)))
+                  (lambda ()
+                    (with-current-buffer new-buf
+                      (goto-char (point-min))
+                      (org-relay-push-new-at-point 'vikunja)))
+                  (lambda ()
+                    (with-current-buffer inbox-buf
+                      (goto-char (point-min))
+                      (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) t)))
+                        (org-relay-delete-at-point))))
+                  (lambda ()
+                    (with-current-buffer new-buf
+                      (goto-char (point-min))
+                      (org-relay-unlink-at-point)))))
+          (let ((on-cancel-fired nil))
+            (org-relay--run-source-async
+             source :on-cancel (lambda () (setq on-cancel-fired t)))
+            (should (org-relay--source-async-active-p 'vikunja))
+            (funcall action)
+            (should on-cancel-fired)
+            (should-not (org-relay--source-async-active-p 'vikunja))))))))
+
+(ert-deftest org-relay-stage5-push-budget-and-8-key-report ()
+  "Stage 5 push budget defers excess pushes, continues local imports, gates cursor, keeps 8 keys."
+  (let* ((expected-keys '(:applied :conflicts :errors :ops :saved-files
+                          :source-name :unsaved-buffers :warnings))
+         (b1 (org-relay-item-create :remote-id "1" :title "Old 1" :status :open))
+         (b2 (org-relay-item-create :remote-id "2" :title "Old 2" :status :open))
+         (imp (org-relay-item-create :remote-id "3" :title "Remote new" :status :open))
+         (h1 (org-relay-test-org-heading
+              :id "id-1" :todo "TODO" :title "Edited 1"
+              :base-item b1 :source-name 'vikunja))
+         (h2 (org-relay-test-org-heading
+              :id "id-2" :todo "TODO" :title "Edited 2"
+              :base-item b2 :source-name 'vikunja))
+         (clock 100.0))
+    (org-relay-test-with-scenario
+        (:files `(("inbox.org" ,(concat h1 h2)))
+         :remote-items (list b1 b2 imp)
+         :initial-cursor "cur-0"
+         :next-cursor "cur-1"
+         :backend-opts
+         (list :on-update
+               (lambda (be item remote _fields)
+                 (setq clock (+ clock 12.0))
+                 (let ((saved (org-relay-item-copy item)))
+                   (setf (org-relay-item-remote-id saved)
+                         (org-relay-item-remote-id remote)
+                         (org-relay-item-revision saved) "rev-pushed")
+                   (org-relay-test-fake-put be saved)
+                   saved))))
+      (let* ((inbox (org-relay-test-vault-file vault "inbox.org"))
+             (org-relay--now-fn (lambda () clock))
+             (org-relay-push-budget-seconds 10)
+             (rep1 (org-relay-sync-source 'vikunja)))
+        ;; Exact 8-key report plist preserved.
+        (should (equal (org-relay-test--report-keys rep1) expected-keys))
+        ;; 1st push ran (took 12s >= 10s budget), 2nd push deferred, pure-local import STILL ran!
+        (should (= (length (org-relay-test-calls-for backend 'update)) 1))
+        (should (= (length (plist-get rep1 :applied)) 2))
+        (should (cl-some (lambda (w) (string-search "deferred 1 push" w))
+                         (plist-get rep1 :warnings)))
+        ;; Cursor NOT advanced because a push was deferred.
+        (should (equal (org-relay-test--cursor) "cur-0"))
+        ;; Imported item is saved on disk.
+        (should (org-relay-test-heading-p (list inbox :title "Remote new")
+                  :exists t))
+        ;; Next sync with no budget finishes the deferred 2nd push and commits cursor.
+        (let* ((org-relay-push-budget-seconds nil)
+               (rep2 (org-relay-sync-source 'vikunja)))
+          (should (org-relay-test-report-p rep2 :clean t :applied-count 1))
+          (should (= (length (org-relay-test-calls-for backend 'update)) 2))
+          (should (equal (org-relay-test--cursor) "cur-1")))))))
+
+(ert-deftest org-relay-trigger-mutation-queue-kill-done-412-and-anti-resurrection ()
+  "Queued `KILL'/`DONE' trigger mutations drain pre-Stage-3 with narrowing, 412 retry, and anti-resurrection."
+  (let* ((it1 (org-relay-item-create :remote-id "1" :revision "r1"
+                                     :title "Kill me" :status :open))
+         (it2 (org-relay-item-create :remote-id "2" :revision "r1"
+                                     :title "Archive me" :status :open))
+         (h1 (org-relay-test-org-heading
+              :id "id-1" :todo "TODO" :title "Kill me"
+              :base-item it1 :source-name 'vikunja))
+         (h2 (org-relay-test-org-heading
+              :id "id-2" :todo "TODO" :title "Archive me"
+              :base-item it2 :source-name 'vikunja)))
+    ;; 1. Async runner: KILL cut subtree -> narrows :cancelled -> :done, 412 retries, no resurrection!
+    ;;    DONE still present in inbox -> dropped from queue and pushed by Stage 3!
+    (org-relay-test-with-scenario
+        (:files `(("inbox.org" :open t
+                   :content ,(concat "#+TODO: TODO(t) | DONE(d) KILL(k)\n" h1 h2)))
+         :remote-items (list it1 it2)
+         :map '(:todo-read (("TODO" . :open) ("DONE" . :done) ("KILL" . :cancelled))
+                :todo-write ((:open . "TODO") (:done . "DONE") (:cancelled . "KILL"))))
+      (let* ((inbox (org-relay-test-vault-file vault "inbox.org"))
+             (buf (find-buffer-visiting inbox))
+             (pending-pull-ok nil)
+             (conflict-once t)
+             (pushed-statuses nil)
+             (done-report nil))
+        (setf (org-relay-test-fake-backend-on-pull-async backend)
+              (lambda (_be _cur on-ok _on-err)
+                (setq pending-pull-ok on-ok)
+                (lambda () nil))
+              (org-relay-test-fake-backend-on-update backend)
+              (lambda (be item remote _fields)
+                (let ((rid (org-relay-item-remote-id remote)))
+                  (if (and (equal rid "1") conflict-once)
+                      (progn
+                        (setq conflict-once nil)
+                        (org-relay-test-fake-put
+                         be (org-relay-item-create
+                             :remote-id "1" :revision "r2"
+                             :title "Kill me" :status :open))
+                        :conflict)
+                    (push (cons rid (org-relay-item-status item)) pushed-statuses)
+                    (let ((saved (org-relay-item-copy item)))
+                      (setf (org-relay-item-remote-id saved) rid
+                            (org-relay-item-revision saved) "r3")
+                      (org-relay-test-fake-put be saved)
+                      saved)))))
+        (org-relay--run-source-async
+         source :on-done (lambda (r) (setq done-report r)))
+        (should (org-relay--source-async-active-p 'vikunja))
+        ;; User changes h1 -> KILL (coalescing twice!) then cuts subtree, and marks h2 -> DONE.
+        (with-current-buffer buf
+          (org-relay-org--goto-id-in-buffer "id-1")
+          (org-relay-org--apply-patch-at-point '(:todo "DONE"))
+          (should (eq (org-relay-sync-item-at-point-maybe
+                       (list :type 'todo-state-change :position (point-marker)
+                             :from "TODO" :to "DONE"))
+                      :queued))
+          (org-relay-org--apply-patch-at-point '(:todo "KILL"))
+          (should (eq (org-relay-sync-item-at-point-maybe
+                       (list :type 'todo-state-change :position (point-marker)
+                             :from "DONE" :to "KILL"))
+                      :queued))
+          ;; Coalesced to 1 entry for rid "1".
+          (should (= (org-relay--pending-trigger-count 'vikunja) 1))
+          ;; Cut the KILL subtree (simulating Doom org-cut-subtree advice).
+          (let ((beg (point))
+                (end (save-excursion (org-end-of-subtree t t) (point))))
+            (delete-region beg end))
+          ;; Mark h2 DONE and keep heading in buffer.
+          (org-relay-org--goto-id-in-buffer "id-2")
+          (org-relay-org--apply-patch-at-point '(:todo "DONE"))
+          (should (eq (org-relay-sync-item-at-point-maybe
+                       (list :type 'todo-state-change :position (point-marker)
+                             :from "TODO" :to "DONE"))
+                      :queued))
+          (should (= (org-relay--pending-trigger-count 'vikunja) 2)))
+        ;; Complete async pull (still returning it1 as :open from before KILL!).
+        (funcall pending-pull-ok
+                 (list :kind :full :items (list it1 it2)
+                       :deleted-ids nil :next-cursor nil))
+        (should done-report)
+        (should (= (org-relay--pending-trigger-count 'vikunja) 0))
+        ;; Both rid "1" (narrowed :cancelled -> :done after 412 retry!) and rid "2" pushed :done.
+        (should (equal (cdr (assoc "1" pushed-statuses)) :done))
+        (should (equal (cdr (assoc "2" pushed-statuses)) :done))
+        ;; Cut heading "1" was NOT resurrected into inbox.org!
+        (should (org-relay-test-heading-p (list buf :title "Kill me") :exists nil))))
+    ;; 2. Transient push failure retains queued KILL mutation, filters rid from all-remote
+    ;;    (preventing resurrection), and sync runner drains it cleanly once backend recovers!
+    (org-relay-test-with-scenario
+        (:files `(("inbox.org" :open t
+                   :content ,(concat "#+TODO: TODO(t) | DONE(d) KILL(k)\n" h1)))
+         :remote-items (list it1)
+         :map '(:todo-read (("TODO" . :open) ("DONE" . :done) ("KILL" . :cancelled))
+                :todo-write ((:open . "TODO") (:done . "DONE") (:cancelled . "KILL"))))
+      (let* ((inbox (org-relay-test-vault-file vault "inbox.org"))
+             (buf (find-buffer-visiting inbox))
+             (pending-pull-ok nil)
+             (fail-update t)
+             (done-report nil))
+        (setf (org-relay-test-fake-backend-on-pull-async backend)
+              (lambda (_be _cur on-ok _on-err)
+                (setq pending-pull-ok on-ok)
+                (lambda () nil))
+              (org-relay-test-fake-backend-on-update backend)
+              (lambda (be item remote _fields)
+                (when fail-update
+                  (signal 'org-relay-source-error
+                          '("Offline" :reason :transport)))
+                (let ((saved (org-relay-item-copy item)))
+                  (setf (org-relay-item-remote-id saved)
+                        (org-relay-item-remote-id remote)
+                        (org-relay-item-revision saved) "r-fixed")
+                  (org-relay-test-fake-put be saved)
+                  saved)))
+        (org-relay--run-source-async
+         source :on-done (lambda (r) (setq done-report r)))
+        (with-current-buffer buf
+          (org-relay-org--goto-id-in-buffer "id-1")
+          (org-relay-org--apply-patch-at-point '(:todo "KILL"))
+          (should (eq (org-relay-sync-item-at-point-maybe
+                       (list :type 'todo-state-change :position (point-marker)))
+                      :queued))
+          (let ((beg (point))
+                (end (save-excursion (org-end-of-subtree t t) (point))))
+            (delete-region beg end)))
+        (funcall pending-pull-ok
+                 (list :kind :full :items (list it1)
+                       :deleted-ids nil :next-cursor nil))
+        ;; Retained in queue with attempts=1, warning emitted, and NOT resurrected!
+        (should (= (org-relay--pending-trigger-count 'vikunja) 1))
+        (should (cl-some (lambda (w) (string-search "Deferred queued trigger" w))
+                         (plist-get done-report :warnings)))
+        (should (org-relay-test-heading-p (list buf :title "Kill me") :exists nil))
+        ;; Backend recovers; SYNC org-relay-sync-source drains queue pre-Stage-3!
+        (setq fail-update nil)
+        (let ((sync-rep (org-relay-sync-source 'vikunja)))
+          (should (org-relay-test-report-p sync-rep :clean t :applied-count 0))
+          (should (= (org-relay--pending-trigger-count 'vikunja) 0))
+          (should (eq (org-relay-item-status (org-relay-backend-get backend "1"))
+                      :done))
+          (should (org-relay-test-heading-p (list buf :title "Kill me") :exists nil)))))
+    ;; 3. Step A error prunes present headings while retaining cut headings.
+    (org-relay-test-with-scenario
+        (:files `(("inbox.org" :open t :content ,(concat h1 h2)))
+         :remote-items (list it1 it2))
+      (let* ((buf (find-buffer-visiting (org-relay-test-vault-file vault "inbox.org")))
+             (pending-pull-err nil)
+             (err-rep nil))
+        (setf (org-relay-test-fake-backend-on-pull-async backend)
+              (lambda (_be _cur _on-ok on-err)
+                (setq pending-pull-err on-err)
+                (lambda () nil)))
+        (org-relay--run-source-async
+         source :on-done (lambda (r) (setq err-rep r)))
+        (with-current-buffer buf
+          (org-relay-org--goto-id-in-buffer "id-1")
+          (org-relay-org--apply-patch-at-point '(:todo "DONE"))
+          (org-relay-sync-item-at-point-maybe
+           (list :type 'todo-state-change :position (point-marker)))
+          (let ((beg (point))
+                (end (save-excursion (org-end-of-subtree t t) (point))))
+            (delete-region beg end))
+          (org-relay-org--goto-id-in-buffer "id-2")
+          (org-relay-org--apply-patch-at-point '(:todo "DONE"))
+          (org-relay-sync-item-at-point-maybe
+           (list :type 'todo-state-change :position (point-marker))))
+        (should (= (org-relay--pending-trigger-count 'vikunja) 2))
+        (funcall pending-pull-err '(org-relay-source-error "Timeout" :reason :transport))
+        (should (org-relay-test-report-p err-rep :error-scopes '(:source)))
+        ;; Cut heading "1" retained; present heading "2" pruned!
+        (should (= (org-relay--pending-trigger-count 'vikunja) 1))
+        (should (equal (plist-get (car (alist-get 'vikunja
+                                                  org-relay--pending-trigger-mutations))
+                                  :remote-id)
+                       "1"))))))
+
+(ert-deftest org-relay-async-runner-bindings-order-step-b-and-interactive ()
+  "Verify dynamic binding capture, `on-done' outside `in-sync', Step B wait/timeout, and async commands."
+  (let* ((it1 (org-relay-item-create :remote-id "1" :title "Imported" :status :open)))
+    (org-relay-test-with-scenario
+        (:files '(("inbox.org" :open t :content ""))
+         :remote-items (list it1)
+         :next-cursor "cur-async")
+      (let* ((inbox (org-relay-test-vault-file vault "inbox.org"))
+             (inbox-buf (find-buffer-visiting inbox))
+             (pending-pull-ok nil)
+             (hook-events nil)
+             (on-done-in-sync 'unset)
+             (done-report nil))
+        (setf (org-relay-test-fake-backend-on-pull-async backend)
+              (lambda (_be _cur on-ok _on-err)
+                (setq pending-pull-ok on-ok)
+                (lambda () nil)))
+        (add-hook 'org-relay-after-sync-functions
+                  (lambda (rs)
+                    (push (list :save-policy org-relay-save-buffers
+                                :in-sync org-relay--in-sync
+                                :count (length rs))
+                          hook-events)))
+        ;; Bind dynamic settings ONLY during launch; unwind BEFORE callback fires!
+        (let ((org-relay-save-buffers :unmodified))
+          (org-relay--run-source-async
+           source
+           :on-done (lambda (r)
+                      (setq on-done-in-sync org-relay--in-sync
+                            done-report r))))
+        ;; Outer org-relay-save-buffers is back to :opened-only now.
+        (should (eq org-relay-save-buffers :opened-only))
+        (funcall pending-pull-ok
+                 (list :kind :full :items (list it1)
+                       :deleted-ids nil :next-cursor "cur-async"))
+        ;; Captured :unmodified saved pre-clean open inbox-buf and was visible to after-sync hook!
+        (should (org-relay-test-report-p done-report
+                  :clean t :applied-count 1 :saved-files (list inbox)))
+        (should-not (buffer-modified-p inbox-buf))
+        (should (equal (org-relay-test--cursor) "cur-async"))
+        (should (= (length hook-events) 1))
+        (should (eq (plist-get (car hook-events) :save-policy) :unmodified))
+        (should (eq (plist-get (car hook-events) :in-sync) t))
+        ;; on-done ran AFTER exiting org-relay--in-sync!
+        (should (null on-done-in-sync))))
+    ;; Step B: unready locator with :busy-p nil fails fast; :busy-p t waits on :on-ready & times out.
+    (org-relay-test-with-scenario
+        (:files '(("inbox.org" ""))
+         :pull-kind :partial)
+      (let* ((base-loc (org-relay-locator-files))
+             (is-busy nil)
+             (timeout-cb nil)
+             (unsub-called nil)
+             (org-relay-locator
+              (list :managed (plist-get base-loc :managed)
+                    :by-id (plist-get base-loc :by-id)
+                    :ready-p (lambda () nil)
+                    :busy-p (lambda () is-busy)
+                    :on-ready (lambda (_cb)
+                                (lambda () (setq unsub-called t)))))
+             (org-relay--run-at-time-fn
+              (lambda (_delay _rep fn &rest args)
+                (setq timeout-cb (lambda () (apply fn args)))
+                'fake-timer))
+             (org-relay--cancel-timer-fn #'ignore)
+             (rep-fast nil)
+             (rep-timeout nil))
+        ;; :busy-p nil -> fails fast without waiting.
+        (org-relay--run-source-async source :on-done (lambda (r) (setq rep-fast r)))
+        (should (eq (plist-get (plist-get (car (plist-get rep-fast :errors)) :detail)
+                               :reason)
+                    :org-mem-unready))
+        (should-not timeout-cb)
+        ;; :busy-p t -> subscribes with bounded timeout timer, fails cleanly on timeout.
+        (setq is-busy t)
+        (org-relay--run-source-async source :on-done (lambda (r) (setq rep-timeout r)))
+        (should (functionp timeout-cb))
+        (funcall timeout-cb)
+        (should unsub-called)
+        (should (eq (plist-get (plist-get (car (plist-get rep-timeout :errors)) :detail)
+                               :reason)
+                    :org-mem-unready))))
+    ;; Interactive org-relay-sync-all-async: empty check, no double after-sync hook, no display-buffer!
+    (org-relay-test-with-scenario
+        (:files '(("s1.org" "") ("s2.org" ""))
+         :source-name 's1
+         :remote-items (list it1))
+      (let* ((f1 (org-relay-test-vault-file vault "s1.org"))
+             (f2 (org-relay-test-vault-file vault "s2.org"))
+             (be2 (org-relay-test-fake-backend-create
+                   :on-pull (lambda (&rest _)
+                              (signal 'org-relay-source-error '("Auth fail")))))
+             (src2 (org-relay-source-create :name 's2 :backend be2 :target f2))
+             (org-relay-sources nil))
+        (setf (org-relay-source-target source) f1)
+        (should-error (org-relay-sync-all-async) :type 'user-error)
+        (let ((org-relay-sources (list source src2))
+              (hook-count 0)
+              (messages nil))
+          (add-hook 'org-relay-after-sync-functions
+                    (lambda (_rs) (cl-incf hook-count)))
+          (cl-letf (((symbol-function 'display-buffer)
+                     (lambda (&rest _)
+                       (error "Async interactive sync must not pop report window")))
+                    ((symbol-function 'message)
+                     (lambda (fmt &rest args)
+                       (push (apply #'format fmt args) messages))))
+            (call-interactively #'org-relay-sync-all-async))
+          ;; Fired exactly once per source (2 sources, zero double-fire).
+          (should (= hook-count 2))
+          ;; Report buffer populated and summary message mentions *org-relay-report* on error.
+          (should (get-buffer org-relay-report-buffer-name))
+          (should (cl-some (lambda (m) (string-search org-relay-report-buffer-name m))
+                           messages)))))))
 
 (provide 'org-relay-test)
 

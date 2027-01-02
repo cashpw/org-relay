@@ -43,25 +43,87 @@
 (declare-function org-mem-entry-property "org-mem" (prop entry))
 (declare-function org-mem-entry-level "org-mem" (x))
 (declare-function org-mem-entry-pos "org-mem" (x))
+(declare-function el-job-ng-busy-p "el-job-ng" (id))
+
+(defvar org-mem--truename<>metadata)
+(defvar org-mem-post-full-scan-functions)
+(defvar org-mem-post-targeted-scan-functions)
 
 (defconst org-relay-org-mem--await-seconds 10
   "Maximum seconds to wait for an active `org-mem' scan before failing.")
 
+(defvar org-relay-org-mem--non-blocking nil
+  "When non-nil, fail fast instead of calling `org-mem-await'.")
+
+(defun org-relay-org-mem--busy-p ()
+  "Return non-nil when `org-mem' has an active background scan."
+  (not (null (and (fboundp 'el-job-ng-busy-p)
+                  (or (el-job-ng-busy-p 'org-mem-updater)
+                      (el-job-ng-busy-p 'org-mem))))))
+
+(defun org-relay-org-mem--cache-empty-p ()
+  "Return non-nil when `org-mem' metadata cache exists and is empty."
+  (and (boundp 'org-mem--truename<>metadata)
+       (hash-table-p org-mem--truename<>metadata)
+       (zerop (hash-table-count org-mem--truename<>metadata))))
+
+(defun org-relay-org-mem--ready-p ()
+  "Return non-nil when `org-mem' is available, idle, and populated."
+  (and (or (fboundp 'org-mem-all-id-nodes)
+           (require 'org-mem nil t))
+       (not (org-relay-org-mem--busy-p))
+       (not (org-relay-org-mem--cache-empty-p))))
+
+(defun org-relay-org-mem--on-ready (callback)
+  "Subscribe CALLBACK to run once when `org-mem' finishes scanning.
+Attaches a self-removing listener to `org-mem-post-full-scan-functions'
+and `org-mem-post-targeted-scan-functions'.  Return a zero-argument
+unsubscribe function."
+  (let ((done nil)
+        (listener nil))
+    (let ((unsub
+           (lambda ()
+             (unless done
+               (setq done t)
+               (when listener
+                 (remove-hook 'org-mem-post-full-scan-functions listener)
+                 (remove-hook 'org-mem-post-targeted-scan-functions listener))))))
+      (setq listener
+            (lambda (&rest _)
+              (when (and (not done) (org-relay-org-mem--ready-p))
+                (funcall unsub)
+                (funcall callback))))
+      (add-hook 'org-mem-post-full-scan-functions listener)
+      (add-hook 'org-mem-post-targeted-scan-functions listener)
+      unsub)))
+
 (defun org-relay-org-mem--ensure-ready (&optional probe-fn)
-  "Ensure `org-mem' is loaded and any active scan has completed.
+  "Ensure `org-mem' is loaded and ready to serve cached nodes.
 PROBE-FN defaults to `org-mem-all-id-nodes' when checking whether
-`org-mem' functions are already bound.  Signals
-`org-relay-source-error' if `org-mem' is unavailable or if
-`org-mem-await' times out before the cache is ready."
+`org-mem' functions are already bound.  When
+`org-relay-org-mem--non-blocking' is non-nil, fails fast if an
+`org-mem' scan is active without calling `org-mem-await'; otherwise
+awaits active scans via `org-mem-await'.  Signals
+`org-relay-source-error' if `org-mem' is unavailable, busy/timed out,
+or its metadata cache is empty."
   (unless (or (fboundp (or probe-fn 'org-mem-all-id-nodes))
               (require 'org-mem nil t))
     (signal 'org-relay-source-error
             (list "Optional dependency `org-mem' is not available"
                   :reason :missing-dependency)))
-  (unless (org-mem-await "org-relay waiting for org-mem..."
-                         org-relay-org-mem--await-seconds)
+  (if org-relay-org-mem--non-blocking
+      (when (org-relay-org-mem--busy-p)
+        (signal 'org-relay-source-error
+                (list "`org-mem' scan is currently in progress"
+                      :reason :org-mem-unready)))
+    (unless (org-mem-await "org-relay waiting for org-mem..."
+                           org-relay-org-mem--await-seconds)
+      (signal 'org-relay-source-error
+              (list "Timed out waiting for `org-mem' scan to finish"
+                    :reason :org-mem-unready))))
+  (when (org-relay-org-mem--cache-empty-p)
     (signal 'org-relay-source-error
-            (list "Timed out waiting for `org-mem' scan to finish"
+            (list "`org-mem' cache is empty; waiting for initial scan"
                   :reason :org-mem-unready))))
 
 (defun org-relay-org-mem--managed (source)
@@ -104,12 +166,16 @@ Uses `org-mem-entry-by-id' and `org-mem-entry-file' (never calling
             (file-truename (expand-file-name raw-file)))))))
 
 (defun org-relay-locator-org-mem ()
-  "Build an `org-mem'-backed locator plist `(:managed :by-id)'.
-Lazily loads `org-mem' when available and falls back to signaling
+  "Build an `org-mem'-backed locator plist for `org-relay'.
+Returns `(:managed :by-id :ready-p :busy-p :on-ready)'.  Lazily loads
+`org-mem' when available and falls back to signaling
 `org-relay-source-error' if unavailable or unready at sync time."
   (require 'org-mem nil t)
   (list :managed #'org-relay-org-mem--managed
-        :by-id #'org-relay-org-mem--by-id))
+        :by-id #'org-relay-org-mem--by-id
+        :ready-p #'org-relay-org-mem--ready-p
+        :busy-p #'org-relay-org-mem--busy-p
+        :on-ready #'org-relay-org-mem--on-ready))
 
 (provide 'org-relay-org-mem)
 

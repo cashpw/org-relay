@@ -927,6 +927,48 @@
              :source-name 'vikunja :clean t :op-counts '(:noop 1)
              :applied-count 0 :unsaved-buffers nil))))
 
+(ert-deftest org-relay-model-backend-lifecycle-and-async-defaults ()
+  "Verify default `begin-run', `end-run', and `*-async' backend fallbacks."
+  (let* ((bare (org-relay-model-test--bare-backend-create))
+         (be (org-relay-test-fake-backend-create
+              :containers '((:id "1" :name "Inbox" :parent-id nil))
+              :items (list (org-relay-item-create :remote-id "r1" :title "One"))))
+         (got-containers nil)
+         (got-pull nil)
+         (got-item nil)
+         (got-err nil))
+    (should (null (org-relay-backend-begin-run bare)))
+    (should (null (org-relay-backend-end-run bare)))
+    ;; Default async methods delegate synchronously to sync generics.
+    (should (null (org-relay-backend-list-containers-async
+                   be (lambda (c) (setq got-containers c)) #'ignore)))
+    (should (equal got-containers '((:id "1" :name "Inbox" :parent-id nil))))
+    (should (null (org-relay-backend-pull-async
+                   be "c0" (lambda (p) (setq got-pull p)) #'ignore)))
+    (should (= (length (plist-get got-pull :items)) 1))
+    (should (null (org-relay-backend-get-async
+                   be "r1" (lambda (it) (setq got-item it)) #'ignore)))
+    (should (org-relay-test-item-p got-item :remote-id "r1" :title "One"))
+    ;; Default async methods route signaled errors into on-error.
+    (should (null (org-relay-backend-get-async
+                   bare "r1" #'ignore (lambda (err) (setq got-err err)))))
+    (should (eq (car got-err) 'org-relay-source-error))
+    (should (eq (plist-get (cddr got-err) :reason) :unsupported))))
+
+(ert-deftest org-relay-model-source-sync-interval-validation ()
+  "Validate `:sync-interval' slot on `org-relay-source-create'."
+  (let* ((be (org-relay-test-fake-backend-create))
+         (s-nil (org-relay-source-create :name 's1 :backend be))
+         (s-int (org-relay-source-create :name 's2 :backend be :sync-interval 900))
+         (s-flt (org-relay-source-create :name 's3 :backend be :sync-interval 0.5)))
+    (should (null (org-relay-source-sync-interval s-nil)))
+    (should (= (org-relay-source-sync-interval s-int) 900))
+    (should (= (org-relay-source-sync-interval s-flt) 0.5))
+    (dolist (bad '(0 -10 "900" fast))
+      (should-error (org-relay-source-create
+                     :name 'bad :backend be :sync-interval bad)
+                    :type 'error))))
+
 (provide 'org-relay-model-test)
 
 ;;; org-relay-model-test.el ends here

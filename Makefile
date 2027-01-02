@@ -2,13 +2,14 @@ EMACS ?= emacs
 PACKAGE_LINT_DIR ?=
 SELECTOR ?= t
 
-CORE_SRC = org-relay-backend.el org-relay-model.el org-relay-org.el org-relay.el
+CORE_SRC = org-relay-backend.el org-relay-model.el org-relay-org.el org-relay.el org-relay-auto.el
 OPT_SRC  = org-relay-org-mem.el
 ALL_SRC  = $(CORE_SRC) $(OPT_SRC)
 TEST_SRC = test/org-relay-test-helpers.el \
            test/org-relay-model-test.el \
            test/org-relay-org-test.el \
-           test/org-relay-test.el
+           test/org-relay-test.el \
+           test/org-relay-auto-test.el
 
 CHECKDOC_EVAL = \
   (progn \

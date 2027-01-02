@@ -13,7 +13,8 @@ calendars, and other services through backend plugins such as
 - Mirror nested remote projects as nested Org headings, or route items to any
   file layout with a small Elisp function
 - Protect local edits with field-level three-way diffing, a read-only dry run,
-  and syncs you trigger manually or from a TODO hook
+  and syncs you trigger manually, from a TODO hook, or in the background via
+  `org-relay-auto-sync-mode`
 
 ## Usage
 
@@ -63,12 +64,37 @@ Every `*-at-point` command works in both `org-mode` and `org-agenda-mode`:
 | :--- | :--- |
 | `org-relay-dry-run` | Preview planned changes in a read-only `*org-relay-report*` buffer without modifying files or remotes |
 | `org-relay-sync-all` | Sync every source in `org-relay-sources` (`C-u` ignores saved cursors for a full resync) |
+| `org-relay-sync-all-async` | Asynchronously sync every source in `org-relay-sources` without popping `*org-relay-report*` |
 | `org-relay-sync-source` | Sync one named source (`C-u` forces a full resync) |
+| `org-relay-sync-source-async` | Asynchronously sync one named source (`C-u` forces a full resync) |
+| `org-relay-auto-sync-mode` | Global minor mode scheduling periodic background syncs per source `:sync-interval` |
+| `org-relay-status` | Display per-source auto-sync schedule, failures, pauses, and queued trigger counts in `*org-relay-status*` |
+| `org-relay-auto-resume` | Clear auth-pause/backoff and immediately run an async sync |
 | `org-relay-sync-item-at-point` | Sync the linked heading at point (`C-u` overrides conflict policy) |
 | `org-relay-sync-item-at-point-maybe` | Hook-safe wrapper for `org-trigger-hook` that skips repeat recursion and read-only or non-status-owned sources, and warns instead of aborting when offline |
 | `org-relay-push-new-at-point` | Export an unlinked heading to a remote source (`C-u` prompts for a container) |
 | `org-relay-delete-at-point` | Ask for confirmation, delete remotely, and strip sync properties locally |
 | `org-relay-unlink-at-point` | Remove `:RELAY_REF:` and `:RELAY_BASE:` locally without touching the remote item |
+
+### Background auto-sync
+
+Set `:sync-interval` (in seconds) on any source in `org-relay-sources` and
+enable `org-relay-auto-sync-mode` to run periodic non-blocking background
+syncs:
+
+```elisp
+(use-package org-relay-auto
+  :commands (org-relay-auto-sync-mode org-relay-status org-relay-auto-resume)
+  :custom
+  (org-relay-auto-agenda-catch-up t))
+```
+
+`org-relay-auto-sync-mode` schedules per-source one-shot timers, binds
+`org-relay-save-buffers` to `:unmodified` and `org-relay-push-budget-seconds`
+to `15`, defers Stage 5 application while a minibuffer or a modified target Org
+buffer is active, coalesces overdue timers after system sleep/wake, backs off
+exponentially on transient errors, and pauses sources on auth errors until
+`org-relay-auto-resume` or a clean manual sync succeeds.
 
 ### Large Org vaults
 
@@ -162,6 +188,8 @@ full two-way backends also implement `get`, `create`, `update`, and `delete`:
 | `org-relay-backend-list-containers` `(backend)` | Optional | List of `(:id ID :name NAME :parent-id PARENT-OR-NIL ...)` |
 | `org-relay-backend-owned-fields` `(backend)` | Optional | Default synced field symbols (default `'(title status priority tags start due body)`) |
 | `org-relay-backend-supported-statuses` `(backend)` | Optional | Supported status list, `:any`, or `nil` (default `'(:open :done)`) |
+| `org-relay-backend-begin-run` / `end-run` `(backend)` | Optional | Run-lifecycle hooks for per-run caching such as resolved tokens |
+| `org-relay-backend-list-containers-async` / `pull-async` / `get-async` | Optional | Non-blocking read methods taking `on-success`/`on-error` callbacks and returning a cancel thunk (default to sync delegation) |
 
 Signal `org-relay-source-error` for source-level failures (auth, rate limits,
 unreachable host) and `org-relay-item-error` for single-item failures (such as
@@ -179,7 +207,8 @@ load.
 | `org-relay-model.el` | Core structs, timestamp and container-path helpers, default mappers, hashing, and the three-way planner |
 | `org-relay-org.el` | Heading reader, non-interactive patcher, target inserter, remote-delete handler, and default file locator |
 | `org-relay-org-mem.el` | Optional lazy-loaded `org-mem` locator adapter |
-| `org-relay.el` | Configuration options, cursor cache, sync orchestrator, report buffer, and interactive commands |
+| `org-relay.el` | Configuration options, cursor cache, sync/async orchestrator, report buffer, and interactive commands |
+| `org-relay-auto.el` | Optional background periodic sync minor mode (`org-relay-auto-sync-mode`), wake/backoff scheduler, and `*org-relay-status*` view |
 
 ## Development
 

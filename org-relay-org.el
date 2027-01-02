@@ -291,99 +291,100 @@ the buffer and binds `org-relay--in-sync' to t around all writes."
   (when patch
     (org-relay-org--validate-patch patch)
     (let ((org-relay--in-sync t))
-      (save-excursion
-        (org-back-to-heading t)
-        (let* ((el (org-element-at-point))
-               (level (org-element-property :level el))
-               (old-todo (when-let* ((kw (org-element-property :todo-keyword el)))
-                           (substring-no-properties kw)))
-               (prio-title (org-relay-org--headline-priority-and-title el))
-               (old-prio (car prio-title))
-               (old-title (cdr prio-title))
-               (old-tags (mapcar #'substring-no-properties (org-get-tags nil t)))
-               (has-todo (plist-member patch :todo))
-               (has-prio (plist-member patch :priority))
-               (has-title (plist-member patch :title))
-               (has-tags (plist-member patch :tags))
-               (new-todo (if has-todo (plist-get patch :todo) old-todo))
-               (new-prio (if has-prio (plist-get patch :priority) old-prio))
-               (new-title (if has-title
-                              (org-relay-org--sanitize-title
-                               (plist-get patch :title))
-                            old-title)))
-          ;; 1. Patch headline prefix directly when todo/priority/title change.
-          (when (or has-todo has-prio has-title)
-            (let* ((parts (delq nil
-                                (list (make-string level ?*)
-                                      (when (and (stringp new-todo)
-                                                 (not (string-empty-p new-todo)))
-                                        new-todo)
-                                      (when new-prio
-                                        (org-relay-org--format-priority new-prio))
-                                      (when (and (stringp new-title)
-                                                 (not (string-empty-p new-title)))
-                                        new-title))))
-                   (headline (if (cdr parts)
-                                 (string-join parts " ")
-                               (concat (car parts) " "))))
-              (delete-region (line-beginning-position) (line-end-position))
-              (insert headline)
-              (when (and (not has-tags) old-tags)
-                (insert " " (org-make-tag-string old-tags))
-                (when org-auto-align-tags
-                  (org-align-tags)))
-              (beginning-of-line)))
-          ;; 2. Patch tags safely after sanitizing every tag.
-          (when has-tags
-            (let ((clean-tags
-                   (delete-dups
-                    (delq nil
-                          (mapcar #'org-relay--sanitize-tag
-                                  (plist-get patch :tags))))))
-              (org-set-tags clean-tags)
-              (beginning-of-line)))
-          ;; 3. Update or clear CLOSED: only when TODO crosses done states.
-          (when has-todo
-            (let ((old-done (org-relay-org--done-keyword-p old-todo))
-                  (new-done (org-relay-org--done-keyword-p new-todo)))
-              (cond
-               ((and (not old-done) new-done)
-                (when org-log-done
-                  (org-add-planning-info 'closed (org-current-effective-time))))
-               ((and old-done (not new-done))
-                (org-add-planning-info nil nil 'closed)))))
-          ;; 4. Patch SCHEDULED: and DEADLINE: verbatim (or clear via planning API).
-          (pcase-dolist (`(,key ,kw ,sym) '((:scheduled "SCHEDULED:" scheduled)
-                                            (:deadline "DEADLINE:" deadline)))
-            (when (plist-member patch key)
-              (let ((val (plist-get patch key)))
-                (if (and (stringp val) (not (string-blank-p val)))
-                    (org-relay-org--set-planning-token kw val)
-                  (org-add-planning-info nil nil sym)))))
-          ;; 5. Patch :properties drawer (ignoring reserved core properties).
-          (when (plist-member patch :properties)
-            (dolist (cell (plist-get patch :properties))
-              (let ((key (upcase (car cell)))
-                    (val (cdr cell)))
-                (unless (member key org-relay--reserved-org-props)
-                  (if (null val)
-                      (org-entry-delete (point) key)
-                    (org-entry-put (point) key val))))))
-          ;; 6. Patch :body after planning line and leading drawers.
-          (when (plist-member patch :body)
-            (let* ((new-body (plist-get patch :body))
-                   (bounds (org-relay-org--body-bounds-at-point))
-                   (beg (car bounds))
-                   (end (cdr bounds)))
-              (delete-region beg end)
-              (goto-char beg)
-              (when (and (stringp new-body) (not (string-empty-p new-body)))
-                (when (and (> (point) (point-min)) (not (bolp)))
-                  (insert "\n"))
-                (let ((escaped (org-relay-org--escape-body new-body)))
-                  (insert escaped)
-                  (unless (string-suffix-p "\n" escaped)
-                    (insert "\n"))))))))))
+      (atomic-change-group
+        (save-excursion
+          (org-back-to-heading t)
+          (let* ((el (org-element-at-point))
+                 (level (org-element-property :level el))
+                 (old-todo (when-let* ((kw (org-element-property :todo-keyword el)))
+                             (substring-no-properties kw)))
+                 (prio-title (org-relay-org--headline-priority-and-title el))
+                 (old-prio (car prio-title))
+                 (old-title (cdr prio-title))
+                 (old-tags (mapcar #'substring-no-properties (org-get-tags nil t)))
+                 (has-todo (plist-member patch :todo))
+                 (has-prio (plist-member patch :priority))
+                 (has-title (plist-member patch :title))
+                 (has-tags (plist-member patch :tags))
+                 (new-todo (if has-todo (plist-get patch :todo) old-todo))
+                 (new-prio (if has-prio (plist-get patch :priority) old-prio))
+                 (new-title (if has-title
+                                (org-relay-org--sanitize-title
+                                 (plist-get patch :title))
+                              old-title)))
+            ;; 1. Patch headline prefix directly when todo/priority/title change.
+            (when (or has-todo has-prio has-title)
+              (let* ((parts (delq nil
+                                  (list (make-string level ?*)
+                                        (when (and (stringp new-todo)
+                                                   (not (string-empty-p new-todo)))
+                                          new-todo)
+                                        (when new-prio
+                                          (org-relay-org--format-priority new-prio))
+                                        (when (and (stringp new-title)
+                                                   (not (string-empty-p new-title)))
+                                          new-title))))
+                     (headline (if (cdr parts)
+                                   (string-join parts " ")
+                                 (concat (car parts) " "))))
+                (delete-region (line-beginning-position) (line-end-position))
+                (insert headline)
+                (when (and (not has-tags) old-tags)
+                  (insert " " (org-make-tag-string old-tags))
+                  (when org-auto-align-tags
+                    (org-align-tags)))
+                (beginning-of-line)))
+            ;; 2. Patch tags safely after sanitizing every tag.
+            (when has-tags
+              (let ((clean-tags
+                     (delete-dups
+                      (delq nil
+                            (mapcar #'org-relay--sanitize-tag
+                                    (plist-get patch :tags))))))
+                (org-set-tags clean-tags)
+                (beginning-of-line)))
+            ;; 3. Update or clear CLOSED: only when TODO crosses done states.
+            (when has-todo
+              (let ((old-done (org-relay-org--done-keyword-p old-todo))
+                    (new-done (org-relay-org--done-keyword-p new-todo)))
+                (cond
+                 ((and (not old-done) new-done)
+                  (when org-log-done
+                    (org-add-planning-info 'closed (org-current-effective-time))))
+                 ((and old-done (not new-done))
+                  (org-add-planning-info nil nil 'closed)))))
+            ;; 4. Patch SCHEDULED: and DEADLINE: verbatim (or clear via planning API).
+            (pcase-dolist (`(,key ,kw ,sym) '((:scheduled "SCHEDULED:" scheduled)
+                                              (:deadline "DEADLINE:" deadline)))
+              (when (plist-member patch key)
+                (let ((val (plist-get patch key)))
+                  (if (and (stringp val) (not (string-blank-p val)))
+                      (org-relay-org--set-planning-token kw val)
+                    (org-add-planning-info nil nil sym)))))
+            ;; 5. Patch :properties drawer (ignoring reserved core properties).
+            (when (plist-member patch :properties)
+              (dolist (cell (plist-get patch :properties))
+                (let ((key (upcase (car cell)))
+                      (val (cdr cell)))
+                  (unless (member key org-relay--reserved-org-props)
+                    (if (null val)
+                        (org-entry-delete (point) key)
+                      (org-entry-put (point) key val))))))
+            ;; 6. Patch :body after planning line and leading drawers.
+            (when (plist-member patch :body)
+              (let* ((new-body (plist-get patch :body))
+                     (bounds (org-relay-org--body-bounds-at-point))
+                     (beg (car bounds))
+                     (end (cdr bounds)))
+                (delete-region beg end)
+                (goto-char beg)
+                (when (and (stringp new-body) (not (string-empty-p new-body)))
+                  (when (and (> (point) (point-min)) (not (bolp)))
+                    (insert "\n"))
+                  (let ((escaped (org-relay-org--escape-body new-body)))
+                    (insert escaped)
+                    (unless (string-suffix-p "\n" escaped)
+                      (insert "\n")))))))))))
   nil)
 
 (defun org-relay-org--write-sync-props (ref base)
@@ -620,7 +621,8 @@ Signals `org-relay-item-error' on nil target, missing `:id', missing
         (when (and (not succeeded)
                    (not was-open)
                    (buffer-live-p buf)
-                   (not (buffer-modified-p buf)))
+                   (not (buffer-modified-p buf))
+                   (not (get-buffer-window buf t)))
           (kill-buffer buf))))))
 
 (defun org-relay-org--apply-remote-delete (policy entry ctx)
@@ -680,15 +682,19 @@ modified on disk."
   t)
 
 (defun org-relay-org--finish-buffers
-    (mutated-buffers opened-buffers pre-existing-buffers save-policy)
+    (mutated-buffers opened-buffers pre-existing-buffers save-policy
+                     &optional pre-clean-buffers)
   "Finalize MUTATED-BUFFERS and OPENED-BUFFERS under SAVE-POLICY.
 PRE-EXISTING-BUFFERS is the `buffer-list' snapshot taken before sync.
-SAVE-POLICY is `:opened-only' (default), `:all', or `:never'.  Only
-buffers in MUTATED-BUFFERS are saved or reported in
-`:unsaved-buffers' and `:saved-files'; unmodified sync-opened buffers
-in OPENED-BUFFERS are killed.  Binds `org-relay--in-sync' to t around
-all saves and isolates per-buffer `save-buffer' errors.  Return a
-plist `(:unsaved-buffers BUFS :saved-files FILES :save-errors ERRORS)'."
+Optional PRE-CLEAN-BUFFERS lists pre-existing buffers that were
+unmodified prior to sync.  SAVE-POLICY is `:opened-only' (default),
+`:unmodified', `:all', or `:never'.  Only buffers in MUTATED-BUFFERS
+are saved or reported in `:unsaved-buffers' and `:saved-files';
+unmodified sync-opened buffers in OPENED-BUFFERS are killed unless
+displayed in a live window.  Binds `org-relay--in-sync' to t around
+all saves, verifies visited file modtimes before saving, and isolates
+per-buffer `save-buffer' errors.  Return a plist
+`(:unsaved-buffers BUFS :saved-files FILES :save-errors ERRORS)'."
   (let ((org-relay--in-sync t)
         (policy (or save-policy :opened-only))
         (all-bufs (delete-dups (append mutated-buffers
@@ -701,17 +707,28 @@ plist `(:unsaved-buffers BUFS :saved-files FILES :save-errors ERRORS)'."
         (let ((was-open (memq buf pre-existing-buffers))
               (dirty (buffer-modified-p buf)))
           (if (not (memq buf mutated-buffers))
-              (when (and (not was-open) (not dirty))
+              (when (and (not was-open)
+                         (not dirty)
+                         (not (get-buffer-window buf t)))
                 (kill-buffer buf))
             (when (and dirty
                        (buffer-file-name buf)
                        (or (eq policy :all)
-                           (and (eq policy :opened-only) (not was-open))))
+                           (and (eq policy :opened-only) (not was-open))
+                           (and (eq policy :unmodified)
+                                (or (not was-open)
+                                    (memq buf pre-clean-buffers)))))
               (let ((buf-name (buffer-name buf))
                     (pre-file (org-relay--canonical-path
                                (buffer-file-name buf))))
                 (condition-case err
                     (with-current-buffer buf
+                      (when (and (buffer-file-name buf)
+                                 (file-exists-p (buffer-file-name buf))
+                                 (not (verify-visited-file-modtime buf)))
+                        (signal 'file-error
+                                (list "File changed on disk before save"
+                                      (buffer-file-name buf))))
                       (save-buffer))
                   (error
                    (push (list :scope :source
@@ -733,7 +750,8 @@ plist `(:unsaved-buffers BUFS :saved-files FILES :save-errors ERRORS)'."
             (when (buffer-live-p buf)
               (if dirty
                   (push buf unsaved)
-                (unless was-open
+                (when (and (not was-open)
+                           (not (get-buffer-window buf t)))
                   (kill-buffer buf))))))))
     (list :unsaved-buffers (nreverse unsaved)
           :saved-files (delete-dups (nreverse saved-files))

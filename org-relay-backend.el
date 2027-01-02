@@ -25,10 +25,12 @@
 ;; Org-agnostic backend plugin protocol for `org-relay'.
 ;;
 ;; Defines the standard error hierarchy (`org-relay-error',
-;; `org-relay-source-error', `org-relay-item-error') and the nine
+;; `org-relay-source-error', `org-relay-item-error') and the
 ;; `cl-defgeneric' methods that third-party service backends implement.
 ;; Read-only feeds only need `org-relay-backend-pull'; full two-way
 ;; backends also specialize `get', `create', `update', and `delete'.
+;; Backends may optionally specialize `begin-run', `end-run', and the
+;; `*-async' read methods for run-scoped caching and non-blocking sync.
 
 ;;; Code:
 
@@ -113,6 +115,57 @@ Return a list of supported statuses, `:any' for pass-through workflow
 trackers, or nil for non-TODO sources."
   (ignore backend)
   '(:open :done))
+
+;;; Section 5: Optional run-lifecycle and asynchronous read methods
+
+(cl-defgeneric org-relay-backend-begin-run (backend)
+  "Prepare BACKEND for the start of a sync run.
+Called once before a sync run begins; backends may use this to scope
+per-run caches such as resolved auth tokens.  Default is a no-op."
+  (ignore backend)
+  nil)
+
+(cl-defgeneric org-relay-backend-end-run (backend)
+  "Release any per-run resources prepared for BACKEND.
+Always paired with `org-relay-backend-begin-run' on completion, error,
+or cancellation.  Default is a no-op."
+  (ignore backend)
+  nil)
+
+(cl-defgeneric org-relay-backend-list-containers-async
+    (backend on-success on-error)
+  "Asynchronously list containers for BACKEND.
+Invoke ON-SUCCESS with the container list, or ON-ERROR with the
+signaled error data.  Return a zero-argument cancel thunk or nil.
+The default method delegates synchronously to
+`org-relay-backend-list-containers'."
+  (condition-case err
+      (funcall on-success (org-relay-backend-list-containers backend))
+    (error (funcall on-error err)))
+  nil)
+
+(cl-defgeneric org-relay-backend-pull-async (backend cursor on-success on-error)
+  "Asynchronously pull from BACKEND starting at CURSOR.
+Invoke ON-SUCCESS with the pull result (or `:cursor-expired'), or
+ON-ERROR with the signaled error data.  Return a zero-argument cancel
+thunk or nil.  The default method delegates synchronously to
+`org-relay-backend-pull'."
+  (condition-case err
+      (funcall on-success (org-relay-backend-pull backend cursor))
+    (error (funcall on-error err)))
+  nil)
+
+(cl-defgeneric org-relay-backend-get-async
+    (backend remote-id on-success on-error)
+  "Asynchronously fetch REMOTE-ID from BACKEND.
+Invoke ON-SUCCESS with the `org-relay-item' or `:not-found', or
+ON-ERROR with the signaled error data.  Return a zero-argument cancel
+thunk or nil.  The default method delegates synchronously to
+`org-relay-backend-get'."
+  (condition-case err
+      (funcall on-success (org-relay-backend-get backend remote-id))
+    (error (funcall on-error err)))
+  nil)
 
 (provide 'org-relay-backend)
 

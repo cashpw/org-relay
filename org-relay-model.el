@@ -120,7 +120,8 @@
   import-filter
   map
   entry->item
-  item->patch)
+  item->patch
+  sync-interval)
 
 (defun org-relay--validate-owned-field (field)
   "Signal an error if FIELD is not a valid owned-field symbol."
@@ -138,14 +139,16 @@
           (import-filter #'org-relay-default-import-filter)
           map
           (entry->item #'org-relay-default-entry->item)
-          (item->patch #'org-relay-default-item->patch))
+          (item->patch #'org-relay-default-item->patch)
+          sync-interval)
   "Create and validate an `org-relay-source' configuration struct.
 NAME is the source symbol key used in `:RELAY_REF:'.  BACKEND is a
 backend struct implementing `org-relay-backend'.  TARGET,
 DEFAULT-CONTAINER, OWNED-FIELDS, CONFLICT-POLICY,
 REMOTE-DELETE-POLICY, ENTRY-FILTER, IMPORT-FILTER, MAP, ENTRY->ITEM,
-and ITEM->PATCH configure placement, field ownership, policies, and
-pure transforms."
+ITEM->PATCH, and SYNC-INTERVAL configure placement, field ownership,
+policies, pure transforms, and optional periodic sync interval in
+seconds."
   (unless (and (symbolp name)
                (not (booleanp name))
                (not (keywordp name))
@@ -154,6 +157,10 @@ pure transforms."
            name))
   (unless backend
     (error "Source `:backend' is required"))
+  (unless (or (null sync-interval)
+              (and (numberp sync-interval) (> sync-interval 0)))
+    (error "Source `:sync-interval' must be nil or a positive number: %S"
+           sync-interval))
   (let ((eff-fields (delete-dups
                      (copy-sequence
                       (or owned-fields
@@ -172,7 +179,8 @@ pure transforms."
      :import-filter (or import-filter #'org-relay-default-import-filter)
      :map map
      :entry->item (or entry->item #'org-relay-default-entry->item)
-     :item->patch (or item->patch #'org-relay-default-item->patch))))
+     :item->patch (or item->patch #'org-relay-default-item->patch)
+     :sync-interval sync-interval)))
 
 (defun org-relay--effective-owned-fields (source)
   "Return the effective owned-field list for SOURCE."
